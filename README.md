@@ -1,0 +1,33 @@
+# Fractal Image Compression (C++20 / CMake / Qt6)
+
+A C++20 implementation of Fractal Image Compression (PIFS) with a Qt6 Widgets GUI, built around the space-for-time design from your Notion notes:
+
+- Precomputes downsampled domain block DC means, squared norms, and 8 dihedral ($D_4$) symmetries into a contiguous 1D `std::vector<float>` array to avoid redundant recomputation (and keep the layout ready for future OpenCL/SIMD acceleration).
+- Multi-threaded CPU encoding via `std::thread` with progress reporting and cancellation.
+- Qt6 desktop GUI (`fic_gui`) for loading images, configuring parameters, running encode/decode asynchronously, inspecting PSNR & timings, and saving/loading `.fic` files.
+- Lightweight CLI (`fic_cli`) for quick testing and benchmarking.
+
+## Build
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+## Run
+
+GUI:
+```bash
+./build/fic_gui
+```
+
+CLI:
+```bash
+./build/fic_cli <input_image> <output_png> [range_size=4] [domain_step=4] [decode_iters=10]
+```
+
+## Next Steps
+
+- Add an optional OpenCL/Vulkan GPU backend for the 1D `DomainPool` dot-product search.
+- Add RGB (YCbCr) color channel support.
+- Add quadtree partitioning to improve compression ratio and edge sharpness.

@@ -1,0 +1,20 @@
+# Build artifacts
+build/
+cmake-build-*/
+out/
+
+# Generated / temporary files
+*.fic
+test_512.png
+reconstructed_512.png
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+
+# IDE / OS
+.vscode/
+.idea/
+*.user
+.DS_Store
