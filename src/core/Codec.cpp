@@ -1,6 +1,7 @@
 #include "core/Codec.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -12,7 +13,10 @@ namespace fic {
 namespace {
 
 constexpr char kMagic[4] = {'F', 'I', 'C', '1'};
-constexpr std::uint32_t kFormatVersion = 1;
+constexpr std::uint32_t kFormatVersionV1 = 1;
+constexpr std::uint32_t kFormatVersionV2 = 2;
+constexpr std::size_t kTransformSerializedBytes =
+    sizeof(std::uint16_t) * 2 + sizeof(std::uint8_t) + sizeof(float) * 2;
 constexpr float kVarianceEpsilon = 1e-6f;
 
 // Maps source pixel (x, y) in an n x n block under D4 symmetry index [0..7].
@@ -73,17 +77,26 @@ DomainPool buildDomainPool(const GrayImage& img, int r, int step) {
         return pool;
     }
 
-    const int countX = (maxX / step) + 1;
-    const int countY = (maxY / step) + 1;
-    const int totalEntries = countX * countY * 8;
+    const int uint16Max = static_cast<int>(std::numeric_limits<std::uint16_t>::max());
+    if (maxX > uint16Max || maxY > uint16Max) {
+        return pool;
+    }
 
-    pool.entryCount = totalEntries;
+    const std::size_t countX = static_cast<std::size_t>(maxX / step) + 1;
+    const std::size_t countY = static_cast<std::size_t>(maxY / step) + 1;
+    const std::size_t maxEntries = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (countX > maxEntries / 8 || countY > (maxEntries / 8) / countX) {
+        return pool;
+    }
+    const std::size_t totalEntries = countX * countY * 8;
+
+    pool.entryCount = static_cast<int>(totalEntries);
     pool.domainX.resize(totalEntries);
     pool.domainY.resize(totalEntries);
     pool.symmetry.resize(totalEntries);
     pool.means.resize(totalEntries);
     pool.normSq.resize(totalEntries);
-    pool.centeredPixels.resize(static_cast<std::size_t>(totalEntries) * pool.blockLen);
+    pool.centeredPixels.resize(totalEntries * static_cast<std::size_t>(pool.blockLen));
 
     std::vector<float> raw(pool.blockLen);
     std::vector<float> centered(pool.blockLen);
@@ -130,53 +143,26 @@ DomainPool buildDomainPool(const GrayImage& img, int r, int step) {
     return pool;
 }
 
-template <typename T>
-bool writePod(std::ostream& out, const T& value) {
-    out.write(reinterpret_cast<const char*>(&value), sizeof(T));
-    return static_cast<bool>(out);
-}
-
-template <typename T>
-bool readPod(std::istream& in, T& value) {
-    in.read(reinterpret_cast<char*>(&value), sizeof(T));
-    return static_cast<bool>(in);
-}
-
-} // namespace
-
-CompressedImage encode(
+std::vector<BlockTransform> encodePlane(
     const GrayImage& input,
     const CompressionParams& params,
+    int r,
+    int step,
+    float maxScale,
     const ProgressCallback& onProgress,
     const std::atomic<bool>* cancelFlag) {
-
-    CompressedImage result;
-    if (input.empty()) {
-        return result;
-    }
-
-    const int r = std::max(2, params.rangeSize);
-    const int d = r * 2;
-    const int step = std::max(1, params.domainStep);
-    const float maxScale = std::clamp(params.maxScale, 0.0f, 1.5f);
-
-    if (input.width < d || input.height < d) {
-        return result;
-    }
 
     const int gridW = input.width / r;
     const int gridH = input.height / r;
     const int totalBlocks = gridW * gridH;
 
-    result.width = gridW * r;
-    result.height = gridH * r;
-    result.rangeSize = r;
-    result.domainSize = d;
-    result.domainStep = step;
-    result.transforms.resize(totalBlocks);
-
     const DomainPool pool = buildDomainPool(input, r, step);
+    if (pool.entryCount <= 0) {
+        return {};
+    }
     const int blockLen = pool.blockLen;
+
+    std::vector<BlockTransform> transforms(totalBlocks);
 
     const unsigned int hw = std::thread::hardware_concurrency();
     const int workerCount = params.threads > 0
@@ -258,7 +244,7 @@ CompressedImage encode(
                 }
             }
 
-            result.transforms[bIdx] = best;
+            transforms[bIdx] = best;
 
             const int done = completedBlocks.fetch_add(1, std::memory_order_relaxed) + 1;
             if (onProgress && (done == totalBlocks || (done % 16) == 0)) {
@@ -284,22 +270,19 @@ CompressedImage encode(
         return {};
     }
 
-    return result;
+    return transforms;
 }
 
-GrayImage decode(const CompressedImage& compressed, int iterations) {
+GrayImage decodePlane(
+    const std::vector<BlockTransform>& transforms,
+    int w,
+    int h,
+    int r,
+    int gridW,
+    int gridH,
+    int iterations) {
+
     GrayImage current;
-    if (compressed.width <= 0 || compressed.height <= 0 || compressed.rangeSize <= 0) {
-        return current;
-    }
-
-    const int w = compressed.width;
-    const int h = compressed.height;
-    const int r = compressed.rangeSize;
-    const int gridW = compressed.gridWidth();
-    const int gridH = compressed.gridHeight();
-    const int iters = std::max(1, iterations);
-
     current.width = w;
     current.height = h;
     current.pixels.assign(static_cast<std::size_t>(w) * h, 128.0f);
@@ -311,10 +294,10 @@ GrayImage decode(const CompressedImage& compressed, int iterations) {
 
     std::vector<float> downsampled(static_cast<std::size_t>(r) * r);
 
-    for (int iter = 0; iter < iters; ++iter) {
+    for (int iter = 0; iter < iterations; ++iter) {
         for (int gy = 0; gy < gridH; ++gy) {
             for (int gx = 0; gx < gridW; ++gx) {
-                const auto& t = compressed.transforms[static_cast<std::size_t>(gy) * gridW + gx];
+                const auto& t = transforms[static_cast<std::size_t>(gy) * gridW + gx];
                 downsampleDomain(current, t.domainX, t.domainY, r, downsampled.data());
 
                 const int rx = gx * r;
@@ -336,22 +319,202 @@ GrayImage decode(const CompressedImage& compressed, int iterations) {
     return current;
 }
 
-double computePsnr(const GrayImage& original, const GrayImage& reconstructed) {
-    const int w = std::min(original.width, reconstructed.width);
-    const int h = std::min(original.height, reconstructed.height);
+double computePlaneMse(const GrayImage& original, const GrayImage& reconstructed, int w, int h) noexcept {
+    double sse = 0.0;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const double diff = static_cast<double>(original.at(x, y)) - static_cast<double>(reconstructed.at(x, y));
+            sse += diff * diff;
+        }
+    }
+    return sse / (static_cast<double>(w) * h);
+}
+
+template <typename T>
+bool writePod(std::ostream& out, const T& value) {
+    out.write(reinterpret_cast<const char*>(&value), sizeof(T));
+    return static_cast<bool>(out);
+}
+
+template <typename T>
+bool readPod(std::istream& in, T& value) {
+    in.read(reinterpret_cast<char*>(&value), sizeof(T));
+    return static_cast<bool>(in);
+}
+
+bool writeTransforms(std::ostream& out, const std::vector<BlockTransform>& transforms) {
+    for (const auto& t : transforms) {
+        if (!writePod(out, t.domainX)
+            || !writePod(out, t.domainY)
+            || !writePod(out, t.symmetry)
+            || !writePod(out, t.scale)
+            || !writePod(out, t.offset)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool readTransforms(
+    std::istream& in,
+    std::size_t expectedCount,
+    int maxDomainX,
+    int maxDomainY,
+    std::vector<BlockTransform>& out) {
+
+    std::uint32_t count = 0;
+    if (!readPod(in, count) || static_cast<std::size_t>(count) != expectedCount) {
+        return false;
+    }
+
+    // Verify enough payload bytes remain in the file before resizing.
+    const std::streampos curPos = in.tellg();
+    in.seekg(0, std::ios::end);
+    const std::streampos endPos = in.tellg();
+    if (curPos < 0 || endPos < curPos) {
+        return false;
+    }
+    in.seekg(curPos);
+
+    const std::uint64_t remaining = static_cast<std::uint64_t>(endPos - curPos);
+    const std::uint64_t maxCount = std::numeric_limits<std::uint64_t>::max() / kTransformSerializedBytes;
+    if (expectedCount > maxCount
+        || remaining < static_cast<std::uint64_t>(expectedCount) * kTransformSerializedBytes) {
+        return false;
+    }
+
+    out.resize(count);
+    for (auto& t : out) {
+        if (!readPod(in, t.domainX)
+            || !readPod(in, t.domainY)
+            || !readPod(in, t.symmetry)
+            || !readPod(in, t.scale)
+            || !readPod(in, t.offset)) {
+            return false;
+        }
+        if (static_cast<int>(t.domainX) > maxDomainX
+            || static_cast<int>(t.domainY) > maxDomainY
+            || t.symmetry >= 8
+            || !std::isfinite(t.scale)
+            || !std::isfinite(t.offset)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+CompressedImage encode(
+    const Image& input,
+    const CompressionParams& params,
+    const ProgressCallback& onProgress,
+    const std::atomic<bool>* cancelFlag) {
+
+    if (!input.hasValidShape()) {
+        return {};
+    }
+
+    if (params.rangeSize < 2
+        || params.rangeSize > std::numeric_limits<int>::max() / 2
+        || !std::isfinite(params.maxScale)) {
+        return {};
+    }
+
+    const int r = params.rangeSize;
+    if (r > std::numeric_limits<int>::max() / r) {
+        return {};
+    }
+    const int d = r * 2;
+    const int step = std::max(1, params.domainStep);
+    const float maxScale = std::clamp(params.maxScale, 0.0f, 1.5f);
+
+    if (input.width() < d || input.height() < d) {
+        return {};
+    }
+
+    const int gridW = input.width() / r;
+    const int gridH = input.height() / r;
+    const int numChannels = input.channelCount();
+    const std::size_t blocksPerChannel =
+        static_cast<std::size_t>(gridW) * static_cast<std::size_t>(gridH);
+    if (blocksPerChannel == 0
+        || blocksPerChannel > static_cast<std::size_t>(std::numeric_limits<int>::max()) / static_cast<std::size_t>(numChannels)) {
+        return {};
+    }
+    const int totalBlocksAll = static_cast<int>(blocksPerChannel) * numChannels;
+
+    CompressedImage result;
+    result.width = gridW * r;
+    result.height = gridH * r;
+    result.rangeSize = r;
+    result.domainSize = d;
+    result.domainStep = step;
+    result.channels.reserve(numChannels);
+
+    for (int ch = 0; ch < numChannels; ++ch) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+            return {};
+        }
+
+        const int completedOffset = ch * blocksPerChannel;
+        ProgressCallback channelProgress;
+        if (onProgress) {
+            channelProgress = [onProgress, completedOffset, totalBlocksAll](int done, int /*total*/) {
+                onProgress(completedOffset + done, totalBlocksAll);
+            };
+        }
+
+        auto transforms = encodePlane(
+            input.channels[ch], params, r, step, maxScale, channelProgress, cancelFlag);
+        if (transforms.empty()) {
+            return {};
+        }
+        result.channels.push_back(std::move(transforms));
+    }
+
+    return result;
+}
+
+Image decode(const CompressedImage& compressed, int iterations) {
+    if (!compressed.hasValidShape()) {
+        return {};
+    }
+
+    const int iters = std::max(1, iterations);
+    const int gridW = compressed.gridWidth();
+    const int gridH = compressed.gridHeight();
+
+    Image result;
+    result.channels.reserve(compressed.channels.size());
+    for (const auto& transforms : compressed.channels) {
+        result.channels.push_back(decodePlane(
+            transforms, compressed.width, compressed.height, compressed.rangeSize, gridW, gridH, iters));
+    }
+    return result;
+}
+
+double computePsnr(const Image& original, const Image& reconstructed) {
+    if (!original.hasValidShape() || !reconstructed.hasValidShape()) {
+        return 0.0;
+    }
+    if (original.channelCount() != reconstructed.channelCount()) {
+        return 0.0;
+    }
+
+    const int w = std::min(original.width(), reconstructed.width());
+    const int h = std::min(original.height(), reconstructed.height());
     if (w <= 0 || h <= 0) {
         return 0.0;
     }
 
-    double mse = 0.0;
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            const double diff = static_cast<double>(original.at(x, y)) - static_cast<double>(reconstructed.at(x, y));
-            mse += diff * diff;
-        }
+    const int numChannels = original.channelCount();
+    double mseSum = 0.0;
+    for (int ch = 0; ch < numChannels; ++ch) {
+        mseSum += computePlaneMse(original.channels[ch], reconstructed.channels[ch], w, h);
     }
-    mse /= static_cast<double>(w) * h;
 
+    const double mse = mseSum / static_cast<double>(numChannels);
     if (mse <= 1e-12) {
         return std::numeric_limits<double>::infinity();
     }
@@ -359,35 +522,43 @@ double computePsnr(const GrayImage& original, const GrayImage& reconstructed) {
 }
 
 bool saveCompressed(const CompressedImage& data, const std::string& path, std::string* errorOut) {
+    if (!data.hasValidShape()) {
+        if (errorOut) *errorOut = "Invalid compressed image data.";
+        return false;
+    }
+
     std::ofstream out(path, std::ios::binary);
     if (!out) {
         if (errorOut) *errorOut = "Failed to open file for writing: " + path;
         return false;
     }
 
-    out.write(kMagic, sizeof(kMagic));
     const auto width = static_cast<std::uint32_t>(data.width);
     const auto height = static_cast<std::uint32_t>(data.height);
     const auto rangeSize = static_cast<std::uint32_t>(data.rangeSize);
     const auto domainSize = static_cast<std::uint32_t>(data.domainSize);
     const auto domainStep = static_cast<std::uint32_t>(data.domainStep);
-    const auto count = static_cast<std::uint32_t>(data.transforms.size());
+    const bool isSingleChannel = (data.channelCount() == 1);
+    const std::uint32_t version = isSingleChannel ? kFormatVersionV1 : kFormatVersionV2;
 
-    bool ok = writePod(out, kFormatVersion)
+    out.write(kMagic, sizeof(kMagic));
+    bool ok = writePod(out, version)
         && writePod(out, width)
         && writePod(out, height)
         && writePod(out, rangeSize)
         && writePod(out, domainSize)
-        && writePod(out, domainStep)
-        && writePod(out, count);
+        && writePod(out, domainStep);
 
-    for (const auto& t : data.transforms) {
-        ok = ok
-            && writePod(out, t.domainX)
-            && writePod(out, t.domainY)
-            && writePod(out, t.symmetry)
-            && writePod(out, t.scale)
-            && writePod(out, t.offset);
+    if (ok && isSingleChannel) {
+        const auto count = static_cast<std::uint32_t>(data.channels[0].size());
+        ok = writePod(out, count) && writeTransforms(out, data.channels[0]);
+    } else if (ok) {
+        const auto channelCount = static_cast<std::uint32_t>(data.channelCount());
+        ok = writePod(out, channelCount);
+        for (const auto& transforms : data.channels) {
+            const auto count = static_cast<std::uint32_t>(transforms.size());
+            ok = ok && writePod(out, count) && writeTransforms(out, transforms);
+        }
     }
 
     if (!ok && errorOut) {
@@ -416,18 +587,31 @@ bool loadCompressed(const std::string& path, CompressedImage& out, std::string* 
     std::uint32_t rangeSize = 0;
     std::uint32_t domainSize = 0;
     std::uint32_t domainStep = 0;
-    std::uint32_t count = 0;
 
-    bool ok = readPod(in, version)
-        && readPod(in, width)
-        && readPod(in, height)
-        && readPod(in, rangeSize)
-        && readPod(in, domainSize)
-        && readPod(in, domainStep)
-        && readPod(in, count);
+    if (!readPod(in, version)
+        || !readPod(in, width)
+        || !readPod(in, height)
+        || !readPod(in, rangeSize)
+        || !readPod(in, domainSize)
+        || !readPod(in, domainStep)) {
+        if (errorOut) *errorOut = "Corrupted .fic file header.";
+        return false;
+    }
 
-    if (!ok || version != kFormatVersion) {
-        if (errorOut) *errorOut = "Unsupported or corrupted .fic file metadata.";
+    // Validate uint32 header fields before casting to int or computing rangeSize * 2.
+    constexpr std::uint32_t kMaxInt = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
+    if (rangeSize < 2
+        || rangeSize > kMaxInt / 2
+        || domainStep == 0
+        || domainStep > kMaxInt
+        || width > kMaxInt
+        || height > kMaxInt
+        || domainSize != rangeSize * 2
+        || width < domainSize
+        || height < domainSize
+        || (width % rangeSize) != 0
+        || (height % rangeSize) != 0) {
+        if (errorOut) *errorOut = "Invalid .fic header geometry.";
         return false;
     }
 
@@ -437,19 +621,39 @@ bool loadCompressed(const std::string& path, CompressedImage& out, std::string* 
     loaded.rangeSize = static_cast<int>(rangeSize);
     loaded.domainSize = static_cast<int>(domainSize);
     loaded.domainStep = static_cast<int>(domainStep);
-    loaded.transforms.resize(count);
 
-    for (auto& t : loaded.transforms) {
-        ok = ok
-            && readPod(in, t.domainX)
-            && readPod(in, t.domainY)
-            && readPod(in, t.symmetry)
-            && readPod(in, t.scale)
-            && readPod(in, t.offset);
+    const std::size_t expectedCount = loaded.expectedBlocksPerChannel();
+    const int maxDomainX = loaded.width - loaded.domainSize;
+    const int maxDomainY = loaded.height - loaded.domainSize;
+
+    bool ok = false;
+    if (version == kFormatVersionV1) {
+        std::vector<BlockTransform> transforms;
+        ok = readTransforms(in, expectedCount, maxDomainX, maxDomainY, transforms);
+        if (ok) {
+            loaded.channels.push_back(std::move(transforms));
+        }
+    } else if (version == kFormatVersionV2) {
+        std::uint32_t channelCount = 0;
+        ok = readPod(in, channelCount) && (channelCount == 1 || channelCount == 3);
+        if (ok) {
+            loaded.channels.reserve(channelCount);
+            for (std::uint32_t c = 0; c < channelCount; ++c) {
+                std::vector<BlockTransform> transforms;
+                ok = readTransforms(in, expectedCount, maxDomainX, maxDomainY, transforms);
+                if (!ok) {
+                    break;
+                }
+                loaded.channels.push_back(std::move(transforms));
+            }
+        }
+    } else {
+        if (errorOut) *errorOut = "Unsupported .fic file version.";
+        return false;
     }
 
-    if (!ok) {
-        if (errorOut) *errorOut = "Unexpected end of file while reading transforms.";
+    if (!ok || !loaded.hasValidHeader()) {
+        if (errorOut) *errorOut = "Invalid or truncated .fic file data.";
         return false;
     }
 

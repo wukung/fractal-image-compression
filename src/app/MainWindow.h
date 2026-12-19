@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Types.h"
+#include "qt/ImageConv.h"
 
 #include <QImage>
 #include <QMainWindow>
@@ -32,21 +33,30 @@ private slots:
     void onOpenFic();
     void onSaveReconstructed();
     void onRedecodeChanged();
+    void onColorModeChanged();
 
 private:
+    enum class SourceKind {
+        None,
+        Image,
+        Fic,
+    };
+
     void buildUi();
+    void updateSourceFromLoadedImage();
+    void setColorModeCombo(fic::qt::ColorMode mode);
+    [[nodiscard]] fic::qt::ColorMode currentColorMode() const;
+    [[nodiscard]] bool isBusy() const noexcept;
     void updatePreviewLabels();
     void setBusy(bool busy);
     void joinWorker();
-
-    static fic::GrayImage toGrayImage(const QImage& image);
-    static QImage toQImage(const fic::GrayImage& image);
 
     QLabel* m_originalLabel = nullptr;
     QLabel* m_reconstructedLabel = nullptr;
     QLabel* m_metricsLabel = nullptr;
     QProgressBar* m_progressBar = nullptr;
 
+    QComboBox* m_colorModeCombo = nullptr;
     QComboBox* m_rangeSizeCombo = nullptr;
     QSpinBox* m_domainStepSpin = nullptr;
     QSpinBox* m_iterationsSpin = nullptr;
@@ -58,11 +68,15 @@ private:
     QPushButton* m_openFicBtn = nullptr;
     QPushButton* m_saveImgBtn = nullptr;
 
-    fic::GrayImage m_sourceGray;
+    SourceKind m_sourceKind = SourceKind::None;
+    QImage m_loadedImage;
+    fic::Image m_sourceImage;
     fic::CompressedImage m_compressed;
     QImage m_originalImage;
     QImage m_reconstructedImage;
 
+    bool m_busy = false;
+    int m_lastCompletedBlocks = 0;
     std::atomic<bool> m_cancelRequested{false};
     std::thread m_worker;
 };

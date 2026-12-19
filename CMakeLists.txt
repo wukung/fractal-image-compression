@@ -60,3 +60,17 @@ target_link_libraries(fic_cli
         fic_core
         Qt6::Gui
 )
+
+# Unit tests
+enable_testing()
+add_executable(fic_tests
+    tests/test_codec.cpp
+)
+
+target_link_libraries(fic_tests
+    PRIVATE
+        fic_core
+        Qt6::Gui
+)
+
+add_test(NAME fic_tests COMMAND fic_tests)

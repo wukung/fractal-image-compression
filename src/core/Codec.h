@@ -8,26 +8,32 @@
 
 namespace fic {
 
+// May be invoked concurrently from multiple worker threads; completion counts
+// can arrive out of order, so callers updating UI progress should be thread-safe
+// and enforce monotonicity.
 using ProgressCallback = std::function<void(int completedBlocks, int totalBlocks)>;
 
-// Encodes a grayscale image into fractal affine block transforms using a
-// precomputed 1D domain block pool (space-for-time optimization).
+// Encodes a 1-channel (grayscale) or 3-channel (planar RGB) image using a
+// precomputed 1D domain block pool per plane (space-for-time optimization).
 CompressedImage encode(
-    const GrayImage& input,
+    const Image& input,
     const CompressionParams& params,
     const ProgressCallback& onProgress = nullptr,
     const std::atomic<bool>* cancelFlag = nullptr);
 
-// Reconstructs a grayscale image via iterative fixed-point decoding.
-GrayImage decode(
+// Reconstructs a multi-channel image via iterative fixed-point decoding.
+Image decode(
     const CompressedImage& compressed,
     int iterations = 10);
 
-// Computes Peak Signal-to-Noise Ratio (dB) over the overlapping top-left region.
-double computePsnr(const GrayImage& original, const GrayImage& reconstructed);
+// Computes Peak Signal-to-Noise Ratio (dB) across all channels over the
+// overlapping top-left region.
+double computePsnr(const Image& original, const Image& reconstructed);
 
-// Saves/loads a compressed fractal image in a simple binary .fic format.
+// Saves a 1-channel image as .fic v1 (grayscale) or a 3-channel image as .fic v2 (RGB).
 bool saveCompressed(const CompressedImage& data, const std::string& path, std::string* errorOut = nullptr);
+
+// Loads both .fic v1 (returned as 1-channel) and .fic v2 (1- or 3-channel).
 bool loadCompressed(const std::string& path, CompressedImage& out, std::string* errorOut = nullptr);
 
 } // namespace fic
