@@ -1,5 +1,6 @@
 #include "core/Codec.h"
 #include "qt/ImageConv.h"
+#include "qt/ImageIO.h"
 
 #include <QImage>
 
@@ -231,6 +232,112 @@ void testInvalidShapesAndV2ChannelLimit() {
     std::remove(badTransformPath.c_str());
 }
 
+void testImageIoFormatsAndRaw() {
+    QImage sample(16, 16, QImage::Format_RGB888);
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            sample.setPixelColor(x, y, QColor((x * 16) % 256, (y * 16) % 256, ((x + y) * 8) % 256));
+        }
+    }
+
+    QString err;
+    for (const char* ext : {"png", "jpg", "tif", "bmp"}) {
+        const QString path = QString("test_io_roundtrip.%1").arg(ext);
+        check(fic::qt::saveImageFile(sample, path, &err), "saveImageFile succeeded");
+        QImage loaded;
+        check(fic::qt::loadImageFile(path, loaded, &err), "loadImageFile succeeded");
+        check(loaded.width() == 16 && loaded.height() == 16, "loaded dimensions match");
+        std::remove(path.toLocal8Bit().constData());
+    }
+
+    // Headerless raw grayscale and RGB round-trip.
+    const QString rawGrayPath = "test_gray_16x16.raw";
+    {
+        std::ofstream out(rawGrayPath.toStdString(), std::ios::binary);
+        for (int i = 0; i < 16 * 16; ++i) {
+            const char v = static_cast<char>(i & 0xFF);
+            out.write(&v, 1);
+        }
+    }
+    QImage rawGray;
+    check(fic::qt::loadRawImageFile(rawGrayPath, 16, 16, 1, rawGray, &err), "loadRawImageFile gray succeeded");
+    check(rawGray.format() == QImage::Format_Grayscale8 && rawGray.width() == 16 && rawGray.height() == 16, "raw gray format/size match");
+    bool grayPixelsOk = true;
+    for (int y = 0; y < 16 && grayPixelsOk; ++y) {
+        const uchar* line = rawGray.constScanLine(y);
+        for (int x = 0; x < 16; ++x) {
+            if (line[x] != static_cast<uchar>((y * 16 + x) & 0xFF)) {
+                grayPixelsOk = false;
+                break;
+            }
+        }
+    }
+    check(grayPixelsOk, "raw gray pixels match");
+    check(!fic::qt::loadRawImageFile(rawGrayPath, 16, 16, 3, rawGray, &err), "loadRawImageFile rejects size mismatch");
+    check(!fic::qt::loadRawImageFile(rawGrayPath, 16, 16, 2, rawGray, &err), "loadRawImageFile rejects invalid channels");
+    check(!fic::qt::loadRawImageFile(rawGrayPath, 0, 16, 1, rawGray, &err), "loadRawImageFile rejects zero width");
+    check(!fic::qt::loadRawImageFile("nonexistent_file.raw", 16, 16, 1, rawGray, &err), "loadRawImageFile rejects missing file");
+    std::remove(rawGrayPath.toLocal8Bit().constData());
+
+    const QString rawRgbPath = "test_rgb_8x8.raw";
+    {
+        std::ofstream out(rawRgbPath.toStdString(), std::ios::binary);
+        for (int i = 0; i < 8 * 8 * 3; ++i) {
+            const char v = static_cast<char>(i & 0xFF);
+            out.write(&v, 1);
+        }
+    }
+    QImage rawRgb;
+    check(fic::qt::loadRawImageFile(rawRgbPath, 8, 8, 3, rawRgb, &err), "loadRawImageFile RGB succeeded");
+    check(rawRgb.format() == QImage::Format_RGB888 && rawRgb.width() == 8 && rawRgb.height() == 8, "raw RGB format/size match");
+    bool rgbPixelsOk = true;
+    for (int y = 0; y < 8 && rgbPixelsOk; ++y) {
+        const uchar* line = rawRgb.constScanLine(y);
+        for (int x = 0; x < 8 * 3; ++x) {
+            if (line[x] != static_cast<uchar>((y * 8 * 3 + x) & 0xFF)) {
+                rgbPixelsOk = false;
+                break;
+            }
+        }
+    }
+    check(rgbPixelsOk, "raw RGB pixels match");
+    std::remove(rawRgbPath.toLocal8Bit().constData());
+
+    // Unaligned widths (row stride padding) for grayscale (5x4x1) and RGB (5x4x3).
+    auto verifyRawPadded = [&](int w, int h, int ch, const char* filename, const char* label) {
+        const QString p = QString::fromLatin1(filename);
+        {
+            std::ofstream out(p.toStdString(), std::ios::binary);
+            for (int i = 0; i < w * h * ch; ++i) {
+                const char v = static_cast<char>((i * 7 + 13) & 0xFF);
+                out.write(&v, 1);
+            }
+        }
+        QImage img;
+        check(fic::qt::loadRawImageFile(p, w, h, ch, img, &err), label);
+        bool ok = (img.width() == w && img.height() == h);
+        for (int y = 0; y < h && ok; ++y) {
+            const uchar* line = img.constScanLine(y);
+            for (int x = 0; x < w * ch; ++x) {
+                const uchar expected = static_cast<uchar>(((y * w * ch + x) * 7 + 13) & 0xFF);
+                if (line[x] != expected) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check(ok, label);
+        std::remove(p.toLocal8Bit().constData());
+    };
+    verifyRawPadded(5, 4, 1, "test_pad_gray_5x4.raw", "raw padded gray 5x4 pixels match");
+    verifyRawPadded(5, 4, 3, "test_pad_rgb_5x4.raw", "raw padded RGB 5x4 pixels match");
+
+    check(!fic::qt::saveImageFile(QImage(), "should_not_exist.png", &err), "saveImageFile rejects null QImage");
+    check(fic::qt::isHeaderlessRawExtension("frame.RAW"), "isHeaderlessRawExtension handles uppercase .RAW");
+    check(fic::qt::isHeaderlessRawExtension("frame.bin"), "isHeaderlessRawExtension handles .bin");
+    check(!fic::qt::isHeaderlessRawExtension("photo.png"), "isHeaderlessRawExtension rejects .png");
+}
+
 } // namespace
 
 int main() {
@@ -238,6 +345,7 @@ int main() {
     testRoundTrip(3, 2u, "test_v2_rgb.fic");
     testToQImageChannelCounts();
     testInvalidShapesAndV2ChannelLimit();
+    testImageIoFormatsAndRaw();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed.\n";

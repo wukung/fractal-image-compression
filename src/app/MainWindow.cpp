@@ -1,8 +1,13 @@
 #include "app/MainWindow.h"
 #include "core/Codec.h"
+#include "qt/ImageIO.h"
 
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFileDialog>
+#include <QFileInfo>
+#include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -72,7 +77,7 @@ void MainWindow::buildUi() {
     m_saveFicBtn = new QPushButton("Save .fic", controlsBox);
     m_saveFicBtn->setEnabled(false);
 
-    m_saveImgBtn = new QPushButton("Save PNG", controlsBox);
+    m_saveImgBtn = new QPushButton("Save Image", controlsBox);
     m_saveImgBtn->setEnabled(false);
 
     controlsLayout->addWidget(m_openBtn);
@@ -149,14 +154,94 @@ void MainWindow::onOpenImage() {
         this,
         "Open Image",
         QString(),
-        "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff);;All Files (*)");
+        fic::qt::buildOpenFileFilter());
     if (path.isEmpty()) {
         return;
     }
 
-    QImage loaded(path);
-    if (loaded.isNull()) {
-        QMessageBox::warning(this, "Error", "Failed to load image:\n" + path);
+    QImage loaded;
+    QString err;
+    const QString ext = QFileInfo(path).suffix().toLower();
+    // Try QImageReader first for .raw so camera RAW files handled by kimg_raw still open directly.
+    bool openedByReader = false;
+    if (ext == "raw") {
+        openedByReader = fic::qt::loadImageFile(path, loaded, &err);
+    }
+
+    if (!openedByReader && fic::qt::isHeaderlessRawExtension(path)) {
+        const qint64 fileSize = QFileInfo(path).size();
+        if (fileSize <= 0) {
+            QMessageBox::warning(this, "Error", "Raw file is empty or unreadable:\n" + path);
+            return;
+        }
+
+        constexpr qint64 kMaxDim = 65535;
+        int guessW = 512;
+        int guessH = 512;
+        int guessChannels = 1;
+
+        auto tryGuessSquare = [&](qint64 bytes, int ch) -> bool {
+            if (bytes <= 0 || (bytes % ch) != 0) {
+                return false;
+            }
+            const qint64 pixels = bytes / ch;
+            if (pixels > kMaxDim * kMaxDim) {
+                return false;
+            }
+            const qint64 side = static_cast<qint64>(std::llround(std::sqrt(static_cast<double>(pixels))));
+            if (side >= 1 && side <= kMaxDim && side * side == pixels) {
+                guessW = static_cast<int>(side);
+                guessH = static_cast<int>(side);
+                guessChannels = ch;
+                return true;
+            }
+            return false;
+        };
+        if (!tryGuessSquare(fileSize, 1)) {
+            tryGuessSquare(fileSize, 3);
+        }
+
+        QDialog dialog(this);
+        dialog.setWindowTitle("Open Raw Pixel Data");
+        auto* form = new QFormLayout(&dialog);
+
+        auto* widthSpin = new QSpinBox(&dialog);
+        widthSpin->setRange(1, static_cast<int>(kMaxDim));
+        widthSpin->setValue(guessW);
+
+        auto* heightSpin = new QSpinBox(&dialog);
+        heightSpin->setRange(1, static_cast<int>(kMaxDim));
+        heightSpin->setValue(guessH);
+
+        auto* channelCombo = new QComboBox(&dialog);
+        channelCombo->addItem("Grayscale (8-bit)", 1);
+        channelCombo->addItem("RGB interleaved (8-bit)", 3);
+        const int chIdx = channelCombo->findData(guessChannels);
+        if (chIdx >= 0) {
+            channelCombo->setCurrentIndex(chIdx);
+        }
+
+        form->addRow("File Size:", new QLabel(QString("%1 bytes").arg(fileSize), &dialog));
+        form->addRow("Width:", widthSpin);
+        form->addRow("Height:", heightSpin);
+        form->addRow("Channels:", channelCombo);
+
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        form->addRow(buttons);
+
+        if (dialog.exec() != QDialog::Accepted) {
+            return;
+        }
+
+        if (!fic::qt::loadRawImageFile(
+                path, widthSpin->value(), heightSpin->value(), channelCombo->currentData().toInt(), loaded, &err)) {
+            QMessageBox::warning(this, "Error", err);
+            return;
+        }
+    } else if (!openedByReader && !fic::qt::loadImageFile(path, loaded, &err)) {
+        QMessageBox::warning(this, "Error", err);
         return;
     }
 
@@ -369,14 +454,30 @@ void MainWindow::onSaveReconstructed() {
         return;
     }
 
-    const QString path = QFileDialog::getSaveFileName(
-        this, "Save Reconstructed Image", "reconstructed.png", "PNG (*.png);;BMP (*.bmp)");
+    QString selectedFilter;
+    QString path = QFileDialog::getSaveFileName(
+        this,
+        "Save Reconstructed Image",
+        "reconstructed.png",
+        fic::qt::buildSaveFileFilter(),
+        &selectedFilter);
     if (path.isEmpty()) {
         return;
     }
 
-    if (!m_reconstructedImage.save(path)) {
-        QMessageBox::warning(this, "Save Error", "Failed to save image:\n" + path);
+    if (QFileInfo(path).suffix().isEmpty()) {
+        if (selectedFilter.startsWith("JPEG")) path += ".jpg";
+        else if (selectedFilter.startsWith("TIFF")) path += ".tif";
+        else if (selectedFilter.startsWith("WebP")) path += ".webp";
+        else if (selectedFilter.startsWith("BMP")) path += ".bmp";
+        else if (selectedFilter.startsWith("PPM")) path += ".ppm";
+        else if (selectedFilter.startsWith("PGM")) path += ".pgm";
+        else path += ".png";
+    }
+
+    QString err;
+    if (!fic::qt::saveImageFile(m_reconstructedImage, path, &err)) {
+        QMessageBox::warning(this, "Save Error", err);
         return;
     }
     statusBar()->showMessage("Saved: " + path);
