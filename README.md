@@ -21,6 +21,12 @@ cmake --build build
 
 GUI:
 ```bash
+# macOS (App Bundle — double-click in Finder without opening Terminal)
+open ./build/fic_gui.app
+# or run the binary directly
+./build/fic_gui.app/Contents/MacOS/fic_gui
+
+# Linux / Windows
 ./build/fic_gui
 ```
 

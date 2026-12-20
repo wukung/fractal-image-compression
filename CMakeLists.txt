@@ -115,6 +115,15 @@ add_executable(fic_gui
     src/app/MainWindow.h
 )
 
+set_target_properties(fic_gui PROPERTIES
+    MACOSX_BUNDLE TRUE
+    MACOSX_BUNDLE_BUNDLE_NAME "Fractal Image Compression"
+    MACOSX_BUNDLE_GUI_IDENTIFIER "com.wukung.fractal-image-compression"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+    WIN32_EXECUTABLE TRUE
+)
+
 target_compile_options(fic_gui PRIVATE ${FIC_WARN_FLAGS})
 
 target_link_libraries(fic_gui
