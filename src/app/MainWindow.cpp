@@ -5,6 +5,7 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -71,11 +72,12 @@ void MainWindow::buildUi() {
     m_iterationsSpin->setRange(1, 20);
     m_iterationsSpin->setValue(10);
 
-    m_iterDelaySpin = new QSpinBox(controlsBox);
-    m_iterDelaySpin->setRange(0, 2000);
-    m_iterDelaySpin->setSingleStep(50);
-    m_iterDelaySpin->setValue(250);
-    m_iterDelaySpin->setSuffix(" ms");
+    m_iterDelaySpin = new QDoubleSpinBox(controlsBox);
+    m_iterDelaySpin->setRange(0.0, 10.0);
+    m_iterDelaySpin->setDecimals(2);
+    m_iterDelaySpin->setSingleStep(0.1);
+    m_iterDelaySpin->setValue(1.0);
+    m_iterDelaySpin->setSuffix(" s");
     m_iterDelaySpin->setToolTip("Pause between reconstruction iterations (0 = instant)");
 
     m_encodeBtn = new QPushButton("Compress && Decode", controlsBox);
@@ -161,7 +163,7 @@ void MainWindow::buildUi() {
     connect(m_openFicBtn, &QPushButton::clicked, this, &MainWindow::onOpenFic);
     connect(m_saveImgBtn, &QPushButton::clicked, this, &MainWindow::onSaveReconstructed);
     connect(m_iterationsSpin, &QSpinBox::valueChanged, this, &MainWindow::onRedecodeChanged);
-    connect(m_iterDelaySpin, &QSpinBox::valueChanged, this, &MainWindow::onIterDelayChanged);
+    connect(m_iterDelaySpin, &QDoubleSpinBox::valueChanged, this, &MainWindow::onIterDelayChanged);
     connect(m_colorModeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onColorModeChanged);
 }
 
@@ -430,10 +432,11 @@ void MainWindow::onReplayClicked() {
     startDecodeAnimation(m_iterationsSpin->value(), m_lastEncodeMs);
 }
 
-void MainWindow::onIterDelayChanged(int ms) {
+void MainWindow::onIterDelayChanged(double seconds) {
     if (!m_decodeTimer || !m_decodeTimer->isActive()) {
         return;
     }
+    const int ms = static_cast<int>(std::lround(seconds * 1000.0));
     if (ms <= 0) {
         finishDecodeAnimationImmediately();
     } else {
@@ -456,7 +459,8 @@ void MainWindow::startDecodeAnimation(int totalIters, qint64 encodeMs) {
         return;
     }
 
-    if (m_iterDelaySpin->value() <= 0) {
+    const int delayMs = static_cast<int>(std::lround(m_iterDelaySpin->value() * 1000.0));
+    if (delayMs <= 0) {
         finishDecodeAnimationImmediately();
         return;
     }
@@ -464,7 +468,7 @@ void MainWindow::startDecodeAnimation(int totalIters, qint64 encodeMs) {
     // Show the first iteration immediately, then advance on timer ticks.
     onDecodeStepTick();
     if (m_decoder && m_decoder->iteration() < m_decodeTargetIters) {
-        m_decodeTimer->start(m_iterDelaySpin->value());
+        m_decodeTimer->start(delayMs);
         m_cancelBtn->setEnabled(true);
     }
 }
@@ -542,16 +546,20 @@ void MainWindow::updateDecodeMetrics(double psnr, qint64 decodeMs, bool finalSte
     const std::size_t ficBytes = fic::serializedSizeBytes(m_compressed);
     const double totalPixels = static_cast<double>(m_compressed.width) * static_cast<double>(m_compressed.height);
     const double bpp = (totalPixels > 0.0) ? (static_cast<double>(ficBytes) * 8.0 / totalPixels) : 0.0;
+    const double rawBytes = totalPixels * (m_compressed.colorSpace == fic::ColorSpace::Grayscale ? 1.0 : 3.0);
+    const double ratio = (ficBytes > 0) ? (rawBytes / static_cast<double>(ficBytes)) : 0.0;
     const QString bppText = QString::number(bpp, 'f', 2);
+    const QString ratioText = QString::number(ratio, 'f', 2);
 
-    QString parts = QString("%1x%2 (%3) | Blocks: %4 | Iter: %5/%6 | Bitrate: %7 bpp")
+    QString parts = QString("%1x%2 (%3) | Blocks: %4 | Iter: %5/%6 | Bitrate: %7 bpp | Ratio: %8:1")
                         .arg(m_compressed.width)
                         .arg(m_compressed.height)
                         .arg(modeText)
                         .arg(m_compressed.totalBlocks())
                         .arg(curIter)
                         .arg(m_decodeTargetIters)
-                        .arg(bppText);
+                        .arg(bppText)
+                        .arg(ratioText);
     if (m_lastEncodeMs >= 0) {
         parts += QString(" | Encode: %1 ms").arg(m_lastEncodeMs);
     }
@@ -563,11 +571,11 @@ void MainWindow::updateDecodeMetrics(double psnr, qint64 decodeMs, bool finalSte
 
     m_metricsLabel->setText(parts);
     statusBar()->showMessage(finalStep
-        ? QString("Done | Bitrate: %1 bpp").arg(bppText)
-        : QString("Reconstructing iteration %1 / %2... | Bitrate: %3 bpp")
+        ? QString("Done | Bitrate: %1 bpp | Ratio: %2:1").arg(bppText, ratioText)
+        : QString("Reconstructing iteration %1 / %2... | Bitrate: %3 bpp | Ratio: %4:1")
               .arg(curIter)
               .arg(m_decodeTargetIters)
-              .arg(bppText));
+              .arg(bppText, ratioText));
 }
 
 void MainWindow::onSaveFic() {

@@ -17,6 +17,7 @@ class Decoder;
 }
 
 class QComboBox;
+class QDoubleSpinBox;
 class QLabel;
 class QProgressBar;
 class QPushButton;
@@ -42,7 +43,7 @@ private slots:
     void onSaveReconstructed();
     void onRedecodeChanged();
     void onReplayClicked();
-    void onIterDelayChanged(int ms);
+    void onIterDelayChanged(double seconds);
     void onDecodeStepTick();
     void onColorModeChanged();
 
@@ -78,7 +79,7 @@ private:
     QComboBox* m_rangeSizeCombo = nullptr;
     QSpinBox* m_domainStepSpin = nullptr;
     QSpinBox* m_iterationsSpin = nullptr;
-    QSpinBox* m_iterDelaySpin = nullptr;
+    QDoubleSpinBox* m_iterDelaySpin = nullptr;
 
     QPushButton* m_openBtn = nullptr;
     QPushButton* m_encodeBtn = nullptr;

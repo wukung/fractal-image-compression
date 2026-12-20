@@ -84,7 +84,7 @@ std::uint32_t readVersionByte(const std::string& path) {
     return version;
 }
 
-void testRoundTrip(const TempDir& tempDir, int channels, std::uint32_t expectedVersion, const std::string& name) {
+void testRoundTrip(const TempDir& tempDir, int channels, const std::string& name) {
     const std::string path = tempDir.filePath(name);
     const fic::Image src = makeSampleImage(32, 32, channels);
     fic::CompressionParams params;
@@ -97,7 +97,7 @@ void testRoundTrip(const TempDir& tempDir, int channels, std::uint32_t expectedV
 
     std::string err;
     check(fic::saveCompressed(enc, path, &err), "saveCompressed succeeded");
-    check(readVersionByte(path) == expectedVersion, "saved .fic version matches");
+    check(readVersionByte(path) == 4u, "saved .fic version is v4 bit-packed");
     check(fic::serializedSizeBytes(enc) == std::filesystem::file_size(path), "serializedSizeBytes matches file size");
 
     fic::CompressedImage loaded;
@@ -110,7 +110,7 @@ void testRoundTrip(const TempDir& tempDir, int channels, std::uint32_t expectedV
     const fic::Image decB = fic::decode(loaded, 6);
     const double psnrA = fic::computePsnr(src, decA);
     const double psnrB = fic::computePsnr(src, decB);
-    check(std::fabs(psnrA - psnrB) < 1e-6, "round-trip decode PSNR matches");
+    check(psnrB > 25.0 && std::fabs(psnrA - psnrB) < 3.0, "v4 quantized round-trip decode PSNR stays close");
 }
 
 void testInvalidShapesAndV2ChannelLimit(const TempDir& tempDir) {
@@ -157,12 +157,15 @@ void testInvalidShapesAndV2ChannelLimit(const TempDir& tempDir) {
     }
     check(!fic::loadCompressed(badGeomPath, loaded, &err), "loadCompressed rejects mismatched domainSize");
 
-    // Out-of-bounds domain coordinates in a valid-sized v1 payload.
+    // Out-of-bounds domain coordinates in a valid-sized v1 payload (force v1 fallback with non-multiple domainX).
     const std::string badCoordPath = tempDir.filePath("test_bad_coord.fic");
     {
         const fic::Image src = makeSampleImage(16, 16, 1);
         fic::CompressedImage enc = fic::encode(src, {});
+        enc.channels[0][0].domainX = 1; // Not a multiple of domainStep (4) -> forces v1 fallback
         check(fic::saveCompressed(enc, badCoordPath, &err), "seed .fic written");
+        check(readVersionByte(badCoordPath) == 1u, "non-aligned domainX falls back to v1");
+        check(fic::serializedSizeBytes(enc) == std::filesystem::file_size(badCoordPath), "v1 fallback size matches");
         enc.channels[0][0].domainX = 9; // maxDomainX = 16 - 8 = 8
         check(!enc.hasValidShape(), "hasValidShape rejects out-of-bounds domainX");
         std::fstream patch(badCoordPath, std::ios::binary | std::ios::in | std::ios::out);
@@ -221,7 +224,9 @@ void testInvalidShapesAndV2ChannelLimit(const TempDir& tempDir) {
         check(!enc.hasValidShape(), "hasValidShape rejects Inf offset");
 
         enc.channels[0][0].offset = 0.0f;
+        enc.channels[0][0].domainX = 1; // Force v1 fallback so raw transform bytes can be patched.
         check(fic::saveCompressed(enc, badTransformPath, &err), "seed transform .fic written");
+        check(readVersionByte(badTransformPath) == 1u, "seed transform file is v1");
         {
             std::fstream patch(badTransformPath, std::ios::binary | std::ios::in | std::ios::out);
             patch.seekp(4 + 7 * sizeof(std::uint32_t) + 2 * sizeof(std::uint16_t));
@@ -243,7 +248,7 @@ void testInvalidShapesAndV2ChannelLimit(const TempDir& tempDir) {
 }
 
 void testYCbCr420RoundTripAndValidation(const TempDir& tempDir) {
-    const std::string path = tempDir.filePath("test_v3_ycbcr420.fic");
+    const std::string path = tempDir.filePath("test_v4_ycbcr420.fic");
     const fic::Image src = makeSampleImage(32, 32, 3);
     fic::CompressionParams params;
     params.rangeSize = 4;
@@ -261,12 +266,12 @@ void testYCbCr420RoundTripAndValidation(const TempDir& tempDir) {
     check(enc.totalBlocks() == 96, "YCbCr420 total blocks is 1.5x single-channel");
 
     std::string err;
-    check(fic::saveCompressed(enc, path, &err), "saveCompressed v3 YCbCr420 succeeded");
-    check(readVersionByte(path) == 3u, "saved YCbCr420 .fic version is 3");
-    check(fic::serializedSizeBytes(enc) == std::filesystem::file_size(path), "v3 serializedSizeBytes matches file size");
+    check(fic::saveCompressed(enc, path, &err), "saveCompressed v4 YCbCr420 succeeded");
+    check(readVersionByte(path) == 4u, "saved YCbCr420 .fic version is 4");
+    check(fic::serializedSizeBytes(enc) == std::filesystem::file_size(path), "v4 YCbCr420 serializedSizeBytes matches file size");
 
     fic::CompressedImage loaded;
-    check(fic::loadCompressed(path, loaded, &err), "loadCompressed v3 YCbCr420 succeeded");
+    check(fic::loadCompressed(path, loaded, &err), "loadCompressed v4 YCbCr420 succeeded");
     check(loaded.colorSpace == fic::ColorSpace::YCbCr420, "loaded colorSpace is YCbCr420");
     check(loaded.totalBlocks() == enc.totalBlocks(), "loaded YCbCr420 block count matches");
 
@@ -275,7 +280,7 @@ void testYCbCr420RoundTripAndValidation(const TempDir& tempDir) {
     check(decA.channelCount() == 3 && decA.width() == 32 && decA.height() == 32, "decoded YCbCr420 dimensions match");
     const double psnrA = fic::computePsnr(src, decA);
     const double psnrB = fic::computePsnr(src, decB);
-    check(std::fabs(psnrA - psnrB) < 1e-6, "YCbCr420 round-trip decode PSNR matches");
+    check(std::fabs(psnrA - psnrB) < 2.0, "YCbCr420 v4 round-trip decode PSNR stays close");
 
     // Image smaller than 2 * domainSize (16) must be rejected for YCbCr420.
     check(fic::encode(makeSampleImage(12, 12, 3), params).empty(), "YCbCr420 rejects image smaller than 2*domainSize");
@@ -357,6 +362,52 @@ void testYCbCr420RoundTripAndValidation(const TempDir& tempDir) {
         out.write(reinterpret_cast<const char*>(&chCount), sizeof(chCount));
     }
     check(!fic::loadCompressed(badCsPath, loaded, &err), "loadCompressed rejects invalid v3 colorSpace");
+
+    // Malicious v4 header with huge dimensions causing uint64 bit-count overflow must be rejected.
+    const std::string badV4OverflowPath = tempDir.filePath("test_bad_v4_overflow.fic");
+    {
+        std::ofstream out(badV4OverflowPath, std::ios::binary);
+        const char magic[4] = {'F', 'I', 'C', '1'};
+        const std::uint32_t header[] = {4u, 2147483646u, 2147483646u, 2u, 4u, 1u};
+        const std::uint8_t cs = static_cast<std::uint8_t>(fic::ColorSpace::Grayscale);
+        const std::uint32_t chCount = 1u;
+        out.write(magic, 4);
+        out.write(reinterpret_cast<const char*>(header), sizeof(header));
+        out.write(reinterpret_cast<const char*>(&cs), sizeof(cs));
+        out.write(reinterpret_cast<const char*>(&chCount), sizeof(chCount));
+    }
+    check(!fic::loadCompressed(badV4OverflowPath, loaded, &err), "loadCompressed rejects overflowing v4 header");
+
+    // v4 round-trip with maxDx == maxDy == 0 (bitsX == bitsY == 0).
+    {
+        const std::string zeroBitsPath = tempDir.filePath("test_v4_8x8.fic");
+        const fic::Image tiny = makeSampleImage(8, 8, 1);
+        fic::CompressionParams tinyParams;
+        tinyParams.rangeSize = 4;
+        tinyParams.domainStep = 4;
+        const fic::CompressedImage tinyEnc = fic::encode(tiny, tinyParams);
+        check(fic::saveCompressed(tinyEnc, zeroBitsPath, &err), "saveCompressed v4 8x8 (0-bit coords) succeeded");
+        check(readVersionByte(zeroBitsPath) == 4u, "v4 8x8 version is 4");
+        check(fic::serializedSizeBytes(tinyEnc) == std::filesystem::file_size(zeroBitsPath), "v4 8x8 size matches");
+        fic::CompressedImage tinyLoaded;
+        check(fic::loadCompressed(zeroBitsPath, tinyLoaded, &err), "loadCompressed v4 8x8 succeeded");
+        check(tinyLoaded.hasValidShape() && tinyLoaded.totalBlocks() == 4, "v4 8x8 loaded valid");
+    }
+
+    // v4 non-square round-trip with bitsX != bitsY (64x24, r=4, step=4).
+    {
+        const std::string rectPath = tempDir.filePath("test_v4_64x24.fic");
+        const fic::Image rect = makeSampleImage(64, 24, 1);
+        fic::CompressionParams rectParams;
+        rectParams.rangeSize = 4;
+        rectParams.domainStep = 4;
+        const fic::CompressedImage rectEnc = fic::encode(rect, rectParams);
+        check(fic::saveCompressed(rectEnc, rectPath, &err), "saveCompressed v4 64x24 succeeded");
+        check(fic::serializedSizeBytes(rectEnc) == std::filesystem::file_size(rectPath), "v4 64x24 size matches");
+        fic::CompressedImage rectLoaded;
+        check(fic::loadCompressed(rectPath, rectLoaded, &err), "loadCompressed v4 64x24 succeeded");
+        check(rectLoaded.hasValidShape() && rectLoaded.width == 64 && rectLoaded.height == 24, "v4 64x24 loaded valid");
+    }
 }
 
 void testStatefulDecoder() {
@@ -424,15 +475,73 @@ void testStatefulDecoder() {
     }
 }
 
+void testLegacyV1V2V3AndScaleFallback(const TempDir& tempDir) {
+    // Explicit round-trips verifying v1 (gray), v2 (RGB), and v3 (YCbCr420) load/save
+    // with exact float parity when transforms fall back from v4.
+    const struct Case {
+        fic::ColorSpace cs;
+        int channels;
+        std::uint32_t expectedVersion;
+        const char* filename;
+    } cases[] = {
+        {fic::ColorSpace::Grayscale, 1, 1u, "test_legacy_v1.fic"},
+        {fic::ColorSpace::Rgb,       3, 2u, "test_legacy_v2.fic"},
+        {fic::ColorSpace::YCbCr420,  3, 3u, "test_legacy_v3.fic"},
+    };
+
+    for (const auto& tc : cases) {
+        const std::string path = tempDir.filePath(tc.filename);
+        const fic::Image src = makeSampleImage(32, 32, tc.channels);
+        fic::CompressionParams params;
+        params.rangeSize = 4;
+        params.domainStep = 4;
+        params.colorSpace = tc.cs;
+        fic::CompressedImage enc = fic::encode(src, params);
+        // Non-multiple domainX forces fallback to v1/v2/v3 float serialization.
+        enc.channels[0][0].domainX = 1;
+
+        std::string err;
+        check(fic::saveCompressed(enc, path, &err), "legacy saveCompressed succeeded");
+        check(readVersionByte(path) == tc.expectedVersion, "legacy .fic version matches");
+        check(fic::serializedSizeBytes(enc) == std::filesystem::file_size(path), "legacy size matches");
+
+        fic::CompressedImage loaded;
+        check(fic::loadCompressed(path, loaded, &err), "legacy loadCompressed succeeded");
+        check(loaded.colorSpace == tc.cs, "legacy colorSpace preserved");
+        const double psnrA = fic::computePsnr(src, fic::decode(enc, 4));
+        const double psnrB = fic::computePsnr(src, fic::decode(loaded, 4));
+        check(std::fabs(psnrA - psnrB) < 1e-6, "legacy float round-trip PSNR exact");
+    }
+
+    // Out-of-range scale (|scale| > 0.99) must fall back to lossless float v1 instead of clamping in v4.
+    {
+        const std::string path = tempDir.filePath("test_scale_fallback_v1.fic");
+        const fic::Image src = makeSampleImage(32, 32, 1);
+        fic::CompressionParams params;
+        params.rangeSize = 4;
+        params.domainStep = 4;
+        fic::CompressedImage enc = fic::encode(src, params);
+        enc.channels[0][0].scale = 1.25f;
+
+        std::string err;
+        check(fic::saveCompressed(enc, path, &err), "out-of-range scale save succeeded");
+        check(readVersionByte(path) == 1u, "out-of-range scale falls back to v1");
+        fic::CompressedImage loaded;
+        check(fic::loadCompressed(path, loaded, &err), "out-of-range scale load succeeded");
+        check(std::fabs(loaded.channels[0][0].scale - 1.25f) < 1e-6f, "out-of-range scale preserved exactly");
+    }
+}
+
 } // namespace
 
 int main() {
     TempDir tempDir;
-    testRoundTrip(tempDir, 1, 1u, "test_v1_gray.fic");
-    testRoundTrip(tempDir, 3, 2u, "test_v2_rgb.fic");
+    testRoundTrip(tempDir, 1, "test_v4_gray.fic");
+    testRoundTrip(tempDir, 3, "test_v4_rgb.fic");
     testInvalidShapesAndV2ChannelLimit(tempDir);
     testYCbCr420RoundTripAndValidation(tempDir);
     testStatefulDecoder();
+    testLegacyV1V2V3AndScaleFallback(tempDir);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed.\n";

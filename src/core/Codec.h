@@ -61,11 +61,11 @@ double computePsnr(const Image& original, const Image& reconstructed);
 // Returns the exact serialized .fic size in bytes (0 if header is invalid).
 [[nodiscard]] std::size_t serializedSizeBytes(const CompressedImage& data) noexcept;
 
-// Saves a 1-channel image as .fic v1 (grayscale), a 3-channel RGB image as .fic v2,
-// or a YCbCr 4:2:0 image as .fic v3.
+// Saves a compressed image as quantized bit-packed .fic v4 when eligible,
+// otherwise falls back to v1 (grayscale), v2 (RGB), or v3 (YCbCr 4:2:0).
 bool saveCompressed(const CompressedImage& data, const std::string& path, std::string* errorOut = nullptr);
 
-// Loads .fic v1 (grayscale), v2 (RGB), and v3 (explicit ColorSpace, including YCbCr 4:2:0).
+// Loads .fic v1 (grayscale), v2 (RGB), v3 (explicit ColorSpace), and v4 (bit-packed quantized).
 bool loadCompressed(const std::string& path, CompressedImage& out, std::string* errorOut = nullptr);
 
 } // namespace fic

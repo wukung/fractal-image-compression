@@ -6,7 +6,8 @@ A C++20 implementation of Fractal Image Compression (PIFS) with a Qt6 Widgets GU
 - Multi-threaded CPU encoding via `std::thread` with progress reporting and cancellation.
 - Qt6 desktop GUI (`fic_gui`) for loading images, configuring parameters, running encode/decode asynchronously, visualizing each reconstruction iteration with an adjustable pause delay (`Delay` / `Replay`), inspecting PSNR & timings, and saving/loading `.fic` files.
 - Supports common image formats via installed Qt6 image plugins (PNG, JPEG, TIFF, BMP, WebP, GIF, Netpbm, AVIF/HEIF, camera RAW via `kimg_raw`, etc.) as well as headerless 8-bit `.raw` / `.bin` pixel data.
-- Supports grayscale (`.fic` v1), planar RGB (`.fic` v2), and chroma-subsampled BT.601 YCbCr 4:2:0 (`.fic` v3) color images through a unified multi-channel codec API.
+- Supports grayscale, planar RGB, and chroma-subsampled BT.601 YCbCr 4:2:0 color images through a unified multi-channel codec API.
+- Serializes eligible encodings to quantized bit-packed `.fic` v4 (dynamic domain-index bit widths, 3-bit symmetry, 6-bit scale, 8-bit offset) with backward-compatible `.fic` v1/v2/v3 loading and fallback. Note: in-memory `decode()` uses unquantized float transforms while `serializedSizeBytes()` reports the quantized v4 size when eligible.
 - Lightweight CLI (`fic_cli`) for quick testing and benchmarking.
 
 ## Build
@@ -33,4 +34,4 @@ CLI:
 
 - Add an optional OpenCL/Vulkan GPU backend for the 1D `DomainPool` dot-product search.
 - Add quadtree partitioning to improve compression ratio and edge sharpness.
-- Add entropy coding / quantization for transform `scale` and `offset` parameters.
+- Add entropy coding (e.g., Huffman/range coding) on top of quantized `.fic` v4 transforms.

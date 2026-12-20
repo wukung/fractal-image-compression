@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -16,9 +17,179 @@ constexpr char kMagic[4] = {'F', 'I', 'C', '1'};
 constexpr std::uint32_t kFormatVersionV1 = 1;
 constexpr std::uint32_t kFormatVersionV2 = 2;
 constexpr std::uint32_t kFormatVersionV3 = 3;
+constexpr std::uint32_t kFormatVersionV4 = 4; // Quantized bit-packed transforms
 constexpr std::size_t kTransformSerializedBytes =
     sizeof(std::uint16_t) * 2 + sizeof(std::uint8_t) + sizeof(float) * 2;
+constexpr int kSymBits = 3;
+constexpr int kScaleBits = 6;       // 63 symmetric levels in [-0.99, +0.99], index 31 == 0.0
+constexpr int kScaleMaxIndex = 62;
+constexpr float kScaleQuantRange = 0.99f;
+constexpr int kOffsetBits = 8;      // 256 levels in [-255.0, +510.0]
+constexpr int kOffsetMaxIndex = 255;
+constexpr float kOffsetQuantMin = -255.0f;
+constexpr float kOffsetQuantMax = 510.0f;
 constexpr float kVarianceEpsilon = 1e-6f;
+
+int bitWidthForMax(std::uint32_t maxVal) noexcept {
+    int bits = 0;
+    while (maxVal > 0) {
+        ++bits;
+        maxVal >>= 1;
+    }
+    return bits;
+}
+
+class BitWriter {
+public:
+    void writeBits(int valueBits, int bits) {
+        if (bits <= 0 || bits > 32) {
+            return;
+        }
+        const std::uint32_t value = static_cast<std::uint32_t>(valueBits);
+        for (int i = 0; i < bits; ++i) {
+            const std::uint8_t bit = static_cast<std::uint8_t>((value >> i) & 1u);
+            m_current |= static_cast<std::uint8_t>(bit << m_bitPos);
+            ++m_bitPos;
+            if (m_bitPos == 8) {
+                m_bytes.push_back(m_current);
+                m_current = 0;
+                m_bitPos = 0;
+            }
+        }
+    }
+
+    std::vector<std::uint8_t> finish() {
+        if (m_bitPos > 0) {
+            m_bytes.push_back(m_current);
+            m_current = 0;
+            m_bitPos = 0;
+        }
+        return std::move(m_bytes);
+    }
+
+private:
+    std::vector<std::uint8_t> m_bytes;
+    std::uint8_t m_current = 0;
+    int m_bitPos = 0;
+};
+
+class BitReader {
+public:
+    explicit BitReader(const std::vector<std::uint8_t>& bytes)
+        : m_bytes(bytes) {}
+
+    bool readBits(int bits, std::uint32_t& out) noexcept {
+        if (bits < 0 || bits > 32) {
+            return false;
+        }
+        std::uint32_t value = 0;
+        for (int i = 0; i < bits; ++i) {
+            if (m_bytePos >= m_bytes.size()) {
+                return false;
+            }
+            const std::uint32_t bit = (m_bytes[m_bytePos] >> m_bitPos) & 1u;
+            value |= (bit << i);
+            ++m_bitPos;
+            if (m_bitPos == 8) {
+                ++m_bytePos;
+                m_bitPos = 0;
+            }
+        }
+        out = value;
+        return true;
+    }
+
+private:
+    const std::vector<std::uint8_t>& m_bytes;
+    std::size_t m_bytePos = 0;
+    int m_bitPos = 0;
+};
+
+std::uint32_t quantizeScale(float scale) noexcept {
+    if (!std::isfinite(scale)) {
+        return static_cast<std::uint32_t>(kScaleMaxIndex / 2); // 0.0
+    }
+    const float clamped = std::clamp(scale, -kScaleQuantRange, kScaleQuantRange);
+    const float norm = (clamped + kScaleQuantRange) / (2.0f * kScaleQuantRange);
+    return static_cast<std::uint32_t>(std::clamp(std::lround(norm * kScaleMaxIndex), 0L, static_cast<long>(kScaleMaxIndex)));
+}
+
+float dequantizeScale(std::uint32_t q) noexcept {
+    if (q > static_cast<std::uint32_t>(kScaleMaxIndex)) {
+        q = static_cast<std::uint32_t>(kScaleMaxIndex);
+    }
+    return -kScaleQuantRange + static_cast<float>(q) * (2.0f * kScaleQuantRange / static_cast<float>(kScaleMaxIndex));
+}
+
+std::uint32_t quantizeOffset(float offset) noexcept {
+    if (!std::isfinite(offset)) {
+        return 0;
+    }
+    const float clamped = std::clamp(offset, kOffsetQuantMin, kOffsetQuantMax);
+    const float norm = (clamped - kOffsetQuantMin) / (kOffsetQuantMax - kOffsetQuantMin);
+    return static_cast<std::uint32_t>(std::clamp(std::lround(norm * kOffsetMaxIndex), 0L, static_cast<long>(kOffsetMaxIndex)));
+}
+
+float dequantizeOffset(std::uint32_t q) noexcept {
+    return kOffsetQuantMin + static_cast<float>(q) * ((kOffsetQuantMax - kOffsetQuantMin) / static_cast<float>(kOffsetMaxIndex));
+}
+
+std::optional<std::size_t> computeV4PayloadBytes(const CompressedImage& data) noexcept {
+    constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t totalBits = 0;
+    for (int c = 0; c < data.channelCount(); ++c) {
+        const int maxDx = data.planeWidth(c) - data.domainSize;
+        const int maxDy = data.planeHeight(c) - data.domainSize;
+        if (maxDx < 0 || maxDy < 0
+            || maxDx > static_cast<int>(std::numeric_limits<std::uint16_t>::max())
+            || maxDy > static_cast<int>(std::numeric_limits<std::uint16_t>::max())) {
+            return std::nullopt;
+        }
+        const int bitsX = bitWidthForMax(static_cast<std::uint32_t>(maxDx / data.domainStep));
+        const int bitsY = bitWidthForMax(static_cast<std::uint32_t>(maxDy / data.domainStep));
+        const std::uint64_t bitsPerBlock = static_cast<std::uint64_t>(bitsX + bitsY + kSymBits + kScaleBits + kOffsetBits);
+        const std::uint64_t gw = static_cast<std::uint64_t>(data.gridWidth(c));
+        const std::uint64_t gh = static_cast<std::uint64_t>(data.gridHeight(c));
+        if (gw == 0 || gh == 0 || gw > kMaxU64 / gh) {
+            return std::nullopt;
+        }
+        const std::uint64_t blocks = gw * gh;
+        if (blocks > kMaxU64 / bitsPerBlock) {
+            return std::nullopt;
+        }
+        const std::uint64_t chBits = blocks * bitsPerBlock;
+        if (totalBits > kMaxU64 - chBits) {
+            return std::nullopt;
+        }
+        totalBits += chBits;
+    }
+
+    const std::uint64_t payloadBytes = (totalBits / 8u) + ((totalBits % 8u) != 0u ? 1u : 0u);
+    if (payloadBytes > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+        return std::nullopt;
+    }
+    return static_cast<std::size_t>(payloadBytes);
+}
+
+bool canEncodeAsV4(const CompressedImage& data) noexcept {
+    if (!data.hasValidHeader()) {
+        return false;
+    }
+    for (int c = 0; c < data.channelCount(); ++c) {
+        for (const auto& t : data.channels[c]) {
+            if ((t.domainX % data.domainStep) != 0
+                || (t.domainY % data.domainStep) != 0
+                || !std::isfinite(t.scale)
+                || std::fabs(t.scale) > kScaleQuantRange
+                || !std::isfinite(t.offset)
+                || t.offset < kOffsetQuantMin
+                || t.offset > kOffsetQuantMax) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 // Maps source pixel (x, y) in an n x n block under D4 symmetry index [0..7].
 void applySymmetry(int sym, int x, int y, int n, int& ox, int& oy) noexcept {
@@ -712,11 +883,20 @@ std::size_t serializedSizeBytes(const CompressedImage& data) noexcept {
         return 0;
     }
 
-    const bool isSingleChannel = (data.channelCount() == 1);
-    const bool isRgb = (data.channelCount() == 3 && data.colorSpace == ColorSpace::Rgb);
-
     // Common header: magic (4) + version/width/height/range/domain/step (6 * 4 = 24)
     std::size_t bytes = sizeof(kMagic) + 6 * sizeof(std::uint32_t);
+    if (canEncodeAsV4(data)) {
+        const auto payloadBytes = computeV4PayloadBytes(data);
+        if (!payloadBytes.has_value()) {
+            return 0;
+        }
+        // v4 adds colorSpace (1) + channelCount (4) + packed bitstream bytes
+        bytes += sizeof(std::uint8_t) + sizeof(std::uint32_t) + *payloadBytes;
+        return bytes;
+    }
+
+    const bool isSingleChannel = (data.channelCount() == 1);
+    const bool isRgb = (data.channelCount() == 3 && data.colorSpace == ColorSpace::Rgb);
     if (isSingleChannel) {
         bytes += sizeof(std::uint32_t); // count
     } else if (isRgb) {
@@ -746,11 +926,12 @@ bool saveCompressed(const CompressedImage& data, const std::string& path, std::s
     const auto rangeSize = static_cast<std::uint32_t>(data.rangeSize);
     const auto domainSize = static_cast<std::uint32_t>(data.domainSize);
     const auto domainStep = static_cast<std::uint32_t>(data.domainStep);
+    const bool useV4 = canEncodeAsV4(data) && computeV4PayloadBytes(data).has_value();
     const bool isSingleChannel = (data.channelCount() == 1);
     const bool isRgb = (data.channelCount() == 3 && data.colorSpace == ColorSpace::Rgb);
-    const std::uint32_t version = isSingleChannel
-        ? kFormatVersionV1
-        : (isRgb ? kFormatVersionV2 : kFormatVersionV3);
+    const std::uint32_t version = useV4
+        ? kFormatVersionV4
+        : (isSingleChannel ? kFormatVersionV1 : (isRgb ? kFormatVersionV2 : kFormatVersionV3));
 
     out.write(kMagic, sizeof(kMagic));
     bool ok = writePod(out, version)
@@ -760,7 +941,35 @@ bool saveCompressed(const CompressedImage& data, const std::string& path, std::s
         && writePod(out, domainSize)
         && writePod(out, domainStep);
 
-    if (ok && isSingleChannel) {
+    if (ok && useV4) {
+        const auto csByte = static_cast<std::uint8_t>(data.colorSpace);
+        const auto channelCount = static_cast<std::uint32_t>(data.channelCount());
+        ok = writePod(out, csByte) && writePod(out, channelCount);
+        if (ok) {
+            BitWriter bw;
+            for (int c = 0; c < data.channelCount(); ++c) {
+                const int maxDx = data.planeWidth(c) - data.domainSize;
+                const int maxDy = data.planeHeight(c) - data.domainSize;
+                const int bitsX = bitWidthForMax(static_cast<std::uint32_t>(maxDx / data.domainStep));
+                const int bitsY = bitWidthForMax(static_cast<std::uint32_t>(maxDy / data.domainStep));
+                for (const auto& t : data.channels[c]) {
+                    const auto qx = static_cast<std::uint32_t>(t.domainX / data.domainStep);
+                    const auto qy = static_cast<std::uint32_t>(t.domainY / data.domainStep);
+                    const auto qSym = static_cast<std::uint32_t>(t.symmetry & 7u);
+                    const std::uint32_t qScale = quantizeScale(t.scale);
+                    const std::uint32_t qOffset = quantizeOffset(t.offset);
+                    bw.writeBits(qx, bitsX);
+                    bw.writeBits(qy, bitsY);
+                    bw.writeBits(qSym, kSymBits);
+                    bw.writeBits(qScale, kScaleBits);
+                    bw.writeBits(qOffset, kOffsetBits);
+                }
+            }
+            const std::vector<std::uint8_t> payload = bw.finish();
+            out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+            ok = static_cast<bool>(out);
+        }
+    } else if (ok && isSingleChannel) {
         const auto count = static_cast<std::uint32_t>(data.channels[0].size());
         ok = writePod(out, count) && writeTransforms(out, data.channels[0]);
     } else if (ok && isRgb) {
@@ -852,7 +1061,7 @@ bool loadCompressed(const std::string& path, CompressedImage& out, std::string* 
         if (ok) {
             loaded.channels.push_back(std::move(transforms));
         }
-    } else if (version == kFormatVersionV2 || version == kFormatVersionV3) {
+    } else if (version == kFormatVersionV2 || version == kFormatVersionV3 || version == kFormatVersionV4) {
         std::uint32_t channelCount = 0;
         if (version == kFormatVersionV2) {
             ok = readPod(in, channelCount) && (channelCount == 1 || channelCount == 3);
@@ -880,7 +1089,68 @@ bool loadCompressed(const std::string& path, CompressedImage& out, std::string* 
             }
         }
 
-        if (ok) {
+        if (ok && version == kFormatVersionV4) {
+            loaded.channels.resize(channelCount);
+            const auto expectedPayloadOpt = computeV4PayloadBytes(loaded);
+            const std::streampos curPos = in.tellg();
+            in.seekg(0, std::ios::end);
+            const std::streampos endPos = in.tellg();
+            if (!expectedPayloadOpt.has_value() || curPos < 0 || endPos < curPos) {
+                ok = false;
+            } else {
+                const std::size_t expectedPayloadBytes = *expectedPayloadOpt;
+                const std::uint64_t remaining = static_cast<std::uint64_t>(endPos - curPos);
+                if (remaining < expectedPayloadBytes) {
+                    ok = false;
+                } else {
+                    in.seekg(curPos);
+                    std::vector<std::uint8_t> payload(expectedPayloadBytes);
+                    in.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+                    ok = static_cast<bool>(in);
+                    if (ok) {
+                        BitReader br(payload);
+                        constexpr std::uint64_t kMaxU16 = std::numeric_limits<std::uint16_t>::max();
+                        for (std::uint32_t c = 0; c < channelCount && ok; ++c) {
+                            const int ci = static_cast<int>(c);
+                            const int maxDx = loaded.planeWidth(ci) - loaded.domainSize;
+                            const int maxDy = loaded.planeHeight(ci) - loaded.domainSize;
+                            const int bitsX = bitWidthForMax(static_cast<std::uint32_t>(maxDx / loaded.domainStep));
+                            const int bitsY = bitWidthForMax(static_cast<std::uint32_t>(maxDy / loaded.domainStep));
+                            const std::size_t count = loaded.expectedBlocksForChannel(ci);
+                            auto& transforms = loaded.channels[ci];
+                            transforms.resize(count);
+                            for (std::size_t i = 0; i < count; ++i) {
+                                std::uint32_t qx = 0, qy = 0, qSym = 0, qScale = 0, qOffset = 0;
+                                if (!br.readBits(bitsX, qx)
+                                    || !br.readBits(bitsY, qy)
+                                    || !br.readBits(kSymBits, qSym)
+                                    || !br.readBits(kScaleBits, qScale)
+                                    || !br.readBits(kOffsetBits, qOffset)) {
+                                    ok = false;
+                                    break;
+                                }
+                                const std::uint64_t dx = static_cast<std::uint64_t>(qx) * static_cast<std::uint64_t>(loaded.domainStep);
+                                const std::uint64_t dy = static_cast<std::uint64_t>(qy) * static_cast<std::uint64_t>(loaded.domainStep);
+                                if (dx > static_cast<std::uint64_t>(maxDx)
+                                    || dy > static_cast<std::uint64_t>(maxDy)
+                                    || dx > kMaxU16
+                                    || dy > kMaxU16
+                                    || qSym >= 8
+                                    || qScale > static_cast<std::uint32_t>(kScaleMaxIndex)) {
+                                    ok = false;
+                                    break;
+                                }
+                                transforms[i].domainX = static_cast<std::uint16_t>(dx);
+                                transforms[i].domainY = static_cast<std::uint16_t>(dy);
+                                transforms[i].symmetry = static_cast<std::uint8_t>(qSym);
+                                transforms[i].scale = dequantizeScale(qScale);
+                                transforms[i].offset = dequantizeOffset(qOffset);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (ok) {
             loaded.channels.reserve(channelCount);
             for (std::uint32_t c = 0; c < channelCount; ++c) {
                 const std::size_t expectedCount = loaded.expectedBlocksForChannel(static_cast<int>(c));

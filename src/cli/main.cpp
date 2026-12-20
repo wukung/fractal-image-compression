@@ -144,11 +144,14 @@ int main(int argc, char* argv[]) {
     const std::size_t ficBytes = fic::serializedSizeBytes(compressed);
     const double totalPixels = static_cast<double>(compressed.width) * static_cast<double>(compressed.height);
     const double bpp = (totalPixels > 0.0) ? (static_cast<double>(ficBytes) * 8.0 / totalPixels) : 0.0;
+    const double rawBytes = totalPixels * (compressed.colorSpace == fic::ColorSpace::Grayscale ? 1.0 : 3.0);
+    const double ratio = (ficBytes > 0) ? (rawBytes / static_cast<double>(ficBytes)) : 0.0;
 
     std::cout << "Encoded " << compressed.width << "x" << compressed.height
               << " (" << csName
               << ", " << compressed.totalBlocks() << " blocks)"
               << " | bitrate=" << bpp << " bpp"
+              << " | ratio=" << ratio << ":1"
               << " | encode=" << encMs << "ms"
               << " | decode=" << decMs << "ms"
               << " | PSNR=" << psnr << " dB\n";
