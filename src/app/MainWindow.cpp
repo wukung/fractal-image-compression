@@ -68,6 +68,7 @@ void MainWindow::buildUi() {
         QString("Auto (%1)").arg(QString::fromUtf8(fic::backendShortKey(hw.preferredBackend))),
         static_cast<int>(fic::ComputeBackend::Auto));
     const fic::ComputeBackend allBackends[] = {
+        fic::ComputeBackend::AppleMetal,
         fic::ComputeBackend::AppleAccelerate,
         fic::ComputeBackend::NvidiaCuda,
         fic::ComputeBackend::IntelOneMkl,

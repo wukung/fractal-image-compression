@@ -50,8 +50,8 @@ bool parseRawSpec(const QString& spec, int& width, int& height, int& channels) {
 void printUsage() {
     std::cerr
         << "Usage: fic_cli --hwinfo\n"
-        << "       fic_cli [--ycbcr] [--backend <auto|cpu|apple|nvidia|intel>] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
-        << "       fic_cli [--ycbcr] [--backend <auto|cpu|apple|nvidia|intel>] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n";
+        << "       fic_cli [--ycbcr] [--backend <auto|cpu|metal|apple|nvidia|intel>] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
+        << "       fic_cli [--ycbcr] [--backend <auto|cpu|metal|apple|nvidia|intel>] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n";
 }
 
 void printHardwareInfo() {
@@ -87,7 +87,7 @@ int main(int argc, char* argv[]) {
             ++argIdx;
         } else if (arg == "--backend") {
             if (argIdx + 1 >= argc || !fic::parseBackendKey(argv[argIdx + 1], requestedBackend)) {
-                std::cerr << "Invalid backend name (expected auto, cpu, apple, nvidia, or intel).\n";
+                std::cerr << "Invalid backend name (expected auto, cpu, metal, apple, nvidia, or intel).\n";
                 printUsage();
                 return 1;
             }

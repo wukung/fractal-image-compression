@@ -54,6 +54,23 @@ bool cudaMatMulNT(
 } // namespace detail
 #endif
 
+#if defined(FIC_HAVE_METAL) && defined(__APPLE__)
+namespace detail {
+bool probeMetalDevice(std::string& deviceNameOut);
+bool encodePlaneMetalImpl(
+    const float* pixels,
+    int width,
+    int height,
+    int rangeSize,
+    int domainStep,
+    float maxScale,
+    std::vector<BlockTransform>& outTransforms,
+    const std::function<void(int, int)>& onProgress,
+    const std::atomic<bool>* cancelFlag,
+    std::string* errorOut);
+} // namespace detail
+#endif
+
 namespace {
 
 std::string toLowerAscii(const std::string& input) {
@@ -192,6 +209,15 @@ HardwareInfo probeHardware() {
     }
 #endif
 
+    bool hasMetal = false;
+    std::string metalDeviceName;
+#if defined(FIC_HAVE_METAL) && defined(__APPLE__)
+    hasMetal = detail::probeMetalDevice(metalDeviceName);
+    if (hasMetal) {
+        info.availableBackends.push_back(ComputeBackend::AppleMetal);
+    }
+#endif
+
     bool hasAccelerate = false;
 #if defined(FIC_HAVE_ACCELERATE) && defined(__APPLE__)
     hasAccelerate = true;
@@ -212,6 +238,11 @@ HardwareInfo probeHardware() {
         }
         info.vendor = HardwareVendor::Nvidia;
         info.vendorName = "NVIDIA";
+    } else if (hasMetal) {
+        info.preferredBackend = ComputeBackend::AppleMetal;
+        if (!metalDeviceName.empty() && info.deviceName.find(metalDeviceName) == std::string::npos) {
+            info.deviceName = metalDeviceName + " (Host: " + info.deviceName + ")";
+        }
     } else if (hasMkl && info.vendor == HardwareVendor::Intel) {
         info.preferredBackend = ComputeBackend::IntelOneMkl;
     } else if (hasAccelerate) {
@@ -262,6 +293,7 @@ const char* backendName(ComputeBackend backend) noexcept {
     case ComputeBackend::Auto:            return "Auto";
     case ComputeBackend::Cpu:             return "CPU (std::thread)";
     case ComputeBackend::AppleAccelerate: return "Apple Accelerate (BLAS/AMX)";
+    case ComputeBackend::AppleMetal:      return "Apple Metal (Fused GPU)";
     case ComputeBackend::NvidiaCuda:      return "NVIDIA CUDA (cuBLAS)";
     case ComputeBackend::IntelOneMkl:     return "Intel oneMKL (BLAS)";
     }
@@ -273,6 +305,7 @@ const char* backendShortKey(ComputeBackend backend) noexcept {
     case ComputeBackend::Auto:            return "auto";
     case ComputeBackend::Cpu:             return "cpu";
     case ComputeBackend::AppleAccelerate: return "apple";
+    case ComputeBackend::AppleMetal:      return "metal";
     case ComputeBackend::NvidiaCuda:      return "nvidia";
     case ComputeBackend::IntelOneMkl:     return "intel";
     }
@@ -291,6 +324,10 @@ bool parseBackendKey(const std::string& key, ComputeBackend& out) noexcept {
     }
     if (k == "apple" || k == "accelerate" || k == "amx") {
         out = ComputeBackend::AppleAccelerate;
+        return true;
+    }
+    if (k == "metal" || k == "apple_metal" || k == "gpu") {
+        out = ComputeBackend::AppleMetal;
         return true;
     }
     if (k == "nvidia" || k == "cuda" || k == "cublas") {
@@ -486,9 +523,51 @@ bool matMulNT(
 
     case ComputeBackend::Auto:
     case ComputeBackend::Cpu:
+    case ComputeBackend::AppleMetal:
     default:
         return false;
     }
+}
+
+bool encodePlaneMetal(
+    const float* pixels,
+    int width,
+    int height,
+    int rangeSize,
+    int domainStep,
+    float maxScale,
+    std::vector<BlockTransform>& outTransforms,
+    const std::function<void(int, int)>& onProgress,
+    const std::atomic<bool>* cancelFlag,
+    std::string* errorOut) {
+
+#if defined(FIC_HAVE_METAL) && defined(__APPLE__)
+    return detail::encodePlaneMetalImpl(
+        pixels,
+        width,
+        height,
+        rangeSize,
+        domainStep,
+        maxScale,
+        outTransforms,
+        onProgress,
+        cancelFlag,
+        errorOut);
+#else
+    (void)pixels;
+    (void)width;
+    (void)height;
+    (void)rangeSize;
+    (void)domainStep;
+    (void)maxScale;
+    (void)outTransforms;
+    (void)onProgress;
+    (void)cancelFlag;
+    if (errorOut) {
+        *errorOut = "Apple Metal backend is not compiled in.";
+    }
+    return false;
+#endif
 }
 
 } // namespace fic

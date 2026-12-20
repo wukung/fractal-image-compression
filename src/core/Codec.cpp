@@ -331,6 +331,52 @@ std::vector<BlockTransform> encodePlane(
     const int gridH = input.height / r;
     const int totalBlocks = gridW * gridH;
 
+    const ComputeBackend activeBackend = resolveBackend(params.backend);
+
+    // Wrap onProgress so any fallback from an accelerated backend never emits
+    // non-monotonic progress counts.
+    std::atomic<int> maxReportedDone{0};
+    ProgressCallback monotonicProgress;
+    if (onProgress) {
+        monotonicProgress = [onProgress, &maxReportedDone](int done, int total) {
+            int prev = maxReportedDone.load(std::memory_order_relaxed);
+            while (done > prev && !maxReportedDone.compare_exchange_weak(prev, done, std::memory_order_relaxed)) {
+            }
+            if (done >= prev) {
+                onProgress(done, total);
+            }
+        };
+    }
+
+    // Fused Apple Metal GPU path: builds the compact 1x FP16 domain pool on GPU
+    // and fuses dot-product + 8x D4 symmetry + arg-min search (no dotMatrix).
+    if (activeBackend == ComputeBackend::AppleMetal && input.width >= r * 2 && input.height >= r * 2) {
+        std::vector<BlockTransform> metalTransforms;
+        std::string metalErr;
+        if (encodePlaneMetal(
+                input.pixels.data(),
+                input.width,
+                input.height,
+                r,
+                step,
+                maxScale,
+                metalTransforms,
+                monotonicProgress,
+                cancelFlag,
+                &metalErr)) {
+            if (backendUsedOut) {
+                *backendUsedOut = ComputeBackend::AppleMetal;
+            }
+            return metalTransforms;
+        }
+        std::cerr << "Warning: backend '" << backendName(activeBackend)
+                  << "' failed; falling back to CPU";
+        if (!metalErr.empty()) {
+            std::cerr << " (" << metalErr << ")";
+        }
+        std::cerr << ".\n";
+    }
+
     const DomainPool pool = buildDomainPool(input, r, step);
     if (pool.entryCount <= 0) {
         return {};
@@ -345,14 +391,13 @@ std::vector<BlockTransform> encodePlane(
         : static_cast<int>(std::max(1u, hw));
     const int actualThreads = std::min(workerCount, totalBlocks);
 
-    const ComputeBackend activeBackend = resolveBackend(params.backend);
     ComputeBackend actualBackendUsed = ComputeBackend::Cpu;
     int fallbackStartBlock = 0;
 
     // Accelerated batched matrix multiplication path:
     // Computes dotMatrix = R_tile * D^T for tiles of centered range blocks against
     // the contiguous DomainPool using Apple Accelerate, NVIDIA CUDA, or Intel oneMKL.
-    if (activeBackend != ComputeBackend::Cpu && pool.entryCount >= 1) {
+    if (activeBackend != ComputeBackend::Cpu && activeBackend != ComputeBackend::AppleMetal && pool.entryCount >= 1) {
         MatMulBContext bCtx;
         std::string initErr;
         const bool ctxReady = bCtx.init(
@@ -537,8 +582,8 @@ std::vector<BlockTransform> encodePlane(
             }
 
             completed = tileEnd;
-            if (onProgress) {
-                onProgress(completed, totalBlocks);
+            if (monotonicProgress) {
+                monotonicProgress(completed, totalBlocks);
             }
         }
 
@@ -637,8 +682,8 @@ std::vector<BlockTransform> encodePlane(
             transforms[bIdx] = best;
 
             const int done = completedBlocks.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (onProgress && (done == totalBlocks || (done % 16) == 0)) {
-                onProgress(done, totalBlocks);
+            if (monotonicProgress && (done == totalBlocks || (done % 16) == 0)) {
+                monotonicProgress(done, totalBlocks);
             }
         }
     };

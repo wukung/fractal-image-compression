@@ -12,6 +12,7 @@ set(CMAKE_AUTORCC ON)
 find_package(Threads REQUIRED)
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Test)
 
+option(FIC_ENABLE_METAL "Enable Apple Metal fused compute shader backend on macOS" ON)
 option(FIC_ENABLE_ACCELERATE "Enable Apple Accelerate BLAS backend on macOS" ON)
 option(FIC_ENABLE_CUDA "Enable NVIDIA CUDA/cuBLAS backend if available" ON)
 option(FIC_ENABLE_MKL "Enable Intel oneMKL backend if available" ON)
@@ -36,6 +37,22 @@ target_link_libraries(fic_core
 )
 
 # Platform parallel matrix-acceleration backends (optional, auto-detected)
+set(FIC_METAL_ENABLED OFF)
+if(APPLE AND FIC_ENABLE_METAL)
+    find_library(METAL_FRAMEWORK Metal)
+    find_library(FOUNDATION_FRAMEWORK Foundation)
+    if(METAL_FRAMEWORK AND FOUNDATION_FRAMEWORK)
+        message(STATUS "FIC backend enabled: Apple Metal (${METAL_FRAMEWORK})")
+        set(FIC_METAL_ENABLED ON)
+        target_sources(fic_core PRIVATE src/core/ComputeBackendMetal.mm)
+        set_source_files_properties(src/core/ComputeBackendMetal.mm PROPERTIES
+            COMPILE_OPTIONS "-fobjc-arc"
+        )
+        target_compile_definitions(fic_core PRIVATE FIC_HAVE_METAL=1)
+        target_link_libraries(fic_core PRIVATE ${METAL_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
+    endif()
+endif()
+
 set(FIC_ACCELERATE_ENABLED OFF)
 if(APPLE AND FIC_ENABLE_ACCELERATE)
     find_library(ACCELERATE_FRAMEWORK Accelerate)
@@ -132,6 +149,9 @@ add_executable(fic_core_tests
 target_compile_options(fic_core_tests PRIVATE ${FIC_WARN_FLAGS})
 if(FIC_ACCELERATE_ENABLED)
     target_compile_definitions(fic_core_tests PRIVATE FIC_HAVE_ACCELERATE=1)
+endif()
+if(FIC_METAL_ENABLED)
+    target_compile_definitions(fic_core_tests PRIVATE FIC_HAVE_METAL=1)
 endif()
 
 target_link_libraries(fic_core_tests

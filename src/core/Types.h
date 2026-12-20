@@ -79,6 +79,7 @@ enum class ComputeBackend : std::uint8_t {
     AppleAccelerate = 2,
     NvidiaCuda = 3,
     IntelOneMkl = 4,
+    AppleMetal = 5,
 };
 
 struct CompressionParams {

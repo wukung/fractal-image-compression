@@ -2,7 +2,9 @@
 
 #include "core/Types.h"
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -101,5 +103,22 @@ bool matMulNT(
     float* C,
     std::string* errorOut = nullptr,
     MatMulBContext* ctx = nullptr);
+
+// Runs the end-to-end fused GPU encoder on Apple Metal (builds the compact FP16
+// domain pool on GPU and fuses dot-product + 8x D4 symmetry + arg-min search
+// without materializing dotMatrix).
+// Returns true on success (including clean cancellation, where outTransforms is empty).
+// Returns false if Metal is unavailable or fails at runtime.
+bool encodePlaneMetal(
+    const float* pixels,
+    int width,
+    int height,
+    int rangeSize,
+    int domainStep,
+    float maxScale,
+    std::vector<BlockTransform>& outTransforms,
+    const std::function<void(int, int)>& onProgress = nullptr,
+    const std::atomic<bool>* cancelFlag = nullptr,
+    std::string* errorOut = nullptr);
 
 } // namespace fic

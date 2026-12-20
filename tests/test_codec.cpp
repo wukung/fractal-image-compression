@@ -614,40 +614,62 @@ void testComputeBackend() {
         if (b == fic::ComputeBackend::Cpu) {
             continue;
         }
-        // Small square output check: C = A * B^T
-        const float A[6] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}; // 2x3
-        const float B[6] = {7.0f, 8.0f, 9.0f, -1.0f, 0.5f, 2.0f}; // 2x3
-        float C[4] = {};
-        std::string err;
-        check(fic::matMulNT(b, 2, 2, 3, A, B, C, &err), "accelerated matMulNT succeeded");
-        check(std::fabs(C[0] - 50.0f) < 1e-4f, "matMulNT C[0,0]");
-        check(std::fabs(C[1] - 6.0f) < 1e-4f, "matMulNT C[0,1]");
-        check(std::fabs(C[2] - 122.0f) < 1e-4f, "matMulNT C[1,0]");
-        check(std::fabs(C[3] - 10.5f) < 1e-4f, "matMulNT C[1,1]");
+        if (b != fic::ComputeBackend::AppleMetal) {
+            // Small square output check: C = A * B^T
+            const float A[6] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}; // 2x3
+            const float B[6] = {7.0f, 8.0f, 9.0f, -1.0f, 0.5f, 2.0f}; // 2x3
+            float C[4] = {};
+            std::string err;
+            check(fic::matMulNT(b, 2, 2, 3, A, B, C, &err), "accelerated matMulNT succeeded");
+            check(std::fabs(C[0] - 50.0f) < 1e-4f, "matMulNT C[0,0]");
+            check(std::fabs(C[1] - 6.0f) < 1e-4f, "matMulNT C[0,1]");
+            check(std::fabs(C[2] - 122.0f) < 1e-4f, "matMulNT C[1,0]");
+            check(std::fabs(C[3] - 10.5f) < 1e-4f, "matMulNT C[1,1]");
 
-        // Non-square M != N with larger K
-        constexpr int M = 3;
-        constexpr int N = 5;
-        constexpr int K = 16;
-        std::vector<float> nA(M * K);
-        std::vector<float> nB(N * K);
-        std::vector<float> nC(M * N, 0.0f);
-        for (int i = 0; i < M * K; ++i) nA[i] = static_cast<float>((i % 7) - 3) * 0.5f;
-        for (int i = 0; i < N * K; ++i) nB[i] = static_cast<float>((i % 5) - 2) * 0.25f;
-        check(fic::matMulNT(b, M, N, K, nA.data(), nB.data(), nC.data(), &err), "non-square matMulNT succeeded");
-        bool nonSqOk = true;
-        for (int r = 0; r < M; ++r) {
-            for (int c = 0; c < N; ++c) {
-                float ref = 0.0f;
-                for (int k = 0; k < K; ++k) {
-                    ref += nA[r * K + k] * nB[c * K + k];
-                }
-                if (std::fabs(nC[r * N + c] - ref) > 1e-4f) {
-                    nonSqOk = false;
+            // Non-square M != N with larger K
+            constexpr int M = 3;
+            constexpr int N = 5;
+            constexpr int K = 16;
+            std::vector<float> nA(M * K);
+            std::vector<float> nB(N * K);
+            std::vector<float> nC(M * N, 0.0f);
+            for (int i = 0; i < M * K; ++i) nA[i] = static_cast<float>((i % 7) - 3) * 0.5f;
+            for (int i = 0; i < N * K; ++i) nB[i] = static_cast<float>((i % 5) - 2) * 0.25f;
+            check(fic::matMulNT(b, M, N, K, nA.data(), nB.data(), nC.data(), &err), "non-square matMulNT succeeded");
+            bool nonSqOk = true;
+            for (int r = 0; r < M; ++r) {
+                for (int c = 0; c < N; ++c) {
+                    float ref = 0.0f;
+                    for (int k = 0; k < K; ++k) {
+                        ref += nA[r * K + k] * nB[c * K + k];
+                    }
+                    if (std::fabs(nC[r * N + c] - ref) > 1e-4f) {
+                        nonSqOk = false;
+                    }
                 }
             }
+            check(nonSqOk, "non-square matMulNT matches reference");
+        } else {
+            // Confirm matMulNT returns false for Metal (uses fused encodePlaneMetal instead).
+            const float dummy[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+            float out[4] = {};
+            check(!fic::matMulNT(b, 2, 2, 2, dummy, dummy, out), "matMulNT returns false for AppleMetal");
+
+            // Also verify Metal generic kernel (rangeSize = 8) matches CPU encode
+            fic::CompressionParams r8Cpu = cpuParams;
+            r8Cpu.rangeSize = 8;
+            r8Cpu.domainStep = 4;
+            const fic::CompressedImage r8CpuEnc = fic::encode(src, r8Cpu);
+            const double r8CpuPsnr = fic::computePsnr(src, fic::decode(r8CpuEnc, 6));
+
+            fic::CompressionParams r8Metal = r8Cpu;
+            r8Metal.backend = b;
+            const fic::CompressedImage r8MetalEnc = fic::encode(src, r8Metal);
+            check(r8MetalEnc.hasValidShape(), "Metal r=8 generic encode valid");
+            check(r8MetalEnc.backendUsed == b, "Metal r=8 records AppleMetal backend");
+            const double r8MetalPsnr = fic::computePsnr(src, fic::decode(r8MetalEnc, 6));
+            check(std::fabs(r8MetalPsnr - r8CpuPsnr) < 0.1, "Metal r=8 PSNR matches CPU");
         }
-        check(nonSqOk, "non-square matMulNT matches reference");
 
         // Multi-tile encode + monotonic progress callback
         fic::CompressionParams accParams = cpuParams;
@@ -697,6 +719,11 @@ void testComputeBackend() {
 
 #if defined(FIC_HAVE_ACCELERATE)
     check(fic::isBackendAvailable(fic::ComputeBackend::AppleAccelerate), "Apple Accelerate is available when FIC_HAVE_ACCELERATE is defined");
+#endif
+#if defined(FIC_HAVE_METAL)
+    if (!fic::isBackendAvailable(fic::ComputeBackend::AppleMetal)) {
+        std::cout << "[SKIP] Apple Metal runtime device unavailable in this environment.\n";
+    }
 #endif
 }
 
