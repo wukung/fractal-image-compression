@@ -98,6 +98,7 @@ void testRoundTrip(const TempDir& tempDir, int channels, std::uint32_t expectedV
     std::string err;
     check(fic::saveCompressed(enc, path, &err), "saveCompressed succeeded");
     check(readVersionByte(path) == expectedVersion, "saved .fic version matches");
+    check(fic::serializedSizeBytes(enc) == std::filesystem::file_size(path), "serializedSizeBytes matches file size");
 
     fic::CompressedImage loaded;
     check(fic::loadCompressed(path, loaded, &err), "loadCompressed succeeded");
@@ -262,6 +263,7 @@ void testYCbCr420RoundTripAndValidation(const TempDir& tempDir) {
     std::string err;
     check(fic::saveCompressed(enc, path, &err), "saveCompressed v3 YCbCr420 succeeded");
     check(readVersionByte(path) == 3u, "saved YCbCr420 .fic version is 3");
+    check(fic::serializedSizeBytes(enc) == std::filesystem::file_size(path), "v3 serializedSizeBytes matches file size");
 
     fic::CompressedImage loaded;
     check(fic::loadCompressed(path, loaded, &err), "loadCompressed v3 YCbCr420 succeeded");
@@ -357,6 +359,71 @@ void testYCbCr420RoundTripAndValidation(const TempDir& tempDir) {
     check(!fic::loadCompressed(badCsPath, loaded, &err), "loadCompressed rejects invalid v3 colorSpace");
 }
 
+void testStatefulDecoder() {
+    // Invalid CompressedImage yields invalid Decoder.
+    fic::Decoder invalidDec(fic::CompressedImage{});
+    check(!invalidDec.isValid(), "invalid Decoder reports !isValid()");
+    invalidDec.reset();
+    check(!invalidDec.isValid() && invalidDec.iteration() == 0, "invalid Decoder reset stays invalid");
+    check(!invalidDec.stepOne(), "invalid Decoder stepOne() returns false");
+    check(invalidDec.currentImage().empty(), "invalid Decoder currentImage() is empty");
+
+    // Step-by-step decoding matches fic::decode() exactly for Grayscale, RGB, and YCbCr420.
+    for (auto cs : {fic::ColorSpace::Grayscale, fic::ColorSpace::Rgb, fic::ColorSpace::YCbCr420}) {
+        const int chCount = (cs == fic::ColorSpace::Grayscale) ? 1 : 3;
+        const fic::Image src = makeSampleImage(32, 32, chCount);
+        fic::CompressionParams params;
+        params.rangeSize = 4;
+        params.domainStep = 4;
+        params.colorSpace = cs;
+
+        const fic::CompressedImage enc = fic::encode(src, params);
+        check(enc.hasValidShape(), "Decoder test encode valid");
+
+        fic::Decoder dec(enc);
+        check(dec.isValid() && dec.iteration() == 0, "Decoder starts at iteration 0");
+        const fic::Image initImg = dec.currentImage();
+        check(!initImg.empty() && std::fabs(initImg.channels[0].at(0, 0) - 128.0f) < 1e-3f,
+              "Decoder initial image is mid-gray 128");
+
+        for (int i = 1; i <= 6; ++i) {
+            check(dec.stepOne(), "Decoder stepOne() succeeds");
+            check(dec.iteration() == i, "Decoder iteration increments");
+            check(!dec.currentImage().empty(), "Decoder intermediate image non-empty");
+        }
+
+        const fic::Image stepped = dec.currentImage();
+        const fic::Image batched = fic::decode(enc, 6);
+        bool exactPixels = (stepped.channelCount() == batched.channelCount()
+                            && stepped.width() == batched.width()
+                            && stepped.height() == batched.height());
+        for (int c = 0; c < stepped.channelCount() && exactPixels; ++c) {
+            const auto& a = stepped.channels[c].pixels;
+            const auto& b = batched.channels[c].pixels;
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                if (std::fabs(a[i] - b[i]) > 1e-6f) {
+                    exactPixels = false;
+                    break;
+                }
+            }
+        }
+        check(exactPixels, "Decoder 6 steps matches decode(6) pixel-for-pixel");
+
+        // decode(enc, 0) clamps iterations to 1.
+        const fic::Image oneStep = fic::decode(enc, 0);
+        check(!oneStep.empty(), "decode(enc, 0) clamps to 1 iteration");
+
+        dec.reset();
+        check(dec.iteration() == 0, "Decoder reset() zeroes iteration");
+        for (int i = 0; i < 6; ++i) {
+            dec.stepOne();
+        }
+        const double replayPsnr = fic::computePsnr(src, dec.currentImage());
+        const double batchPsnr = fic::computePsnr(src, batched);
+        check(std::fabs(replayPsnr - batchPsnr) < 1e-6, "Decoder replay after reset() matches");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -365,6 +432,7 @@ int main() {
     testRoundTrip(tempDir, 3, 2u, "test_v2_rgb.fic");
     testInvalidShapesAndV2ChannelLimit(tempDir);
     testYCbCr420RoundTripAndValidation(tempDir);
+    testStatefulDecoder();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed.\n";

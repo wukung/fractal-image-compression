@@ -21,6 +21,7 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStatusBar>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -36,6 +37,7 @@ MainWindow::MainWindow(QWidget* parent)
 }
 
 MainWindow::~MainWindow() {
+    stopDecodeAnimation();
     m_cancelRequested.store(true);
     joinWorker();
 }
@@ -69,11 +71,21 @@ void MainWindow::buildUi() {
     m_iterationsSpin->setRange(1, 20);
     m_iterationsSpin->setValue(10);
 
+    m_iterDelaySpin = new QSpinBox(controlsBox);
+    m_iterDelaySpin->setRange(0, 2000);
+    m_iterDelaySpin->setSingleStep(50);
+    m_iterDelaySpin->setValue(250);
+    m_iterDelaySpin->setSuffix(" ms");
+    m_iterDelaySpin->setToolTip("Pause between reconstruction iterations (0 = instant)");
+
     m_encodeBtn = new QPushButton("Compress && Decode", controlsBox);
     m_encodeBtn->setEnabled(false);
 
     m_cancelBtn = new QPushButton("Cancel", controlsBox);
     m_cancelBtn->setEnabled(false);
+
+    m_replayBtn = new QPushButton("Replay", controlsBox);
+    m_replayBtn->setEnabled(false);
 
     m_saveFicBtn = new QPushButton("Save .fic", controlsBox);
     m_saveFicBtn->setEnabled(false);
@@ -92,9 +104,12 @@ void MainWindow::buildUi() {
     controlsLayout->addWidget(m_domainStepSpin);
     controlsLayout->addWidget(new QLabel("Decode Iters:", controlsBox));
     controlsLayout->addWidget(m_iterationsSpin);
+    controlsLayout->addWidget(new QLabel("Delay:", controlsBox));
+    controlsLayout->addWidget(m_iterDelaySpin);
     controlsLayout->addSpacing(12);
     controlsLayout->addWidget(m_encodeBtn);
     controlsLayout->addWidget(m_cancelBtn);
+    controlsLayout->addWidget(m_replayBtn);
     controlsLayout->addStretch();
     controlsLayout->addWidget(m_saveFicBtn);
     controlsLayout->addWidget(m_saveImgBtn);
@@ -135,13 +150,18 @@ void MainWindow::buildUi() {
     setCentralWidget(central);
     statusBar()->showMessage("Ready");
 
+    m_decodeTimer = new QTimer(this);
+    connect(m_decodeTimer, &QTimer::timeout, this, &MainWindow::onDecodeStepTick);
+
     connect(m_openBtn, &QPushButton::clicked, this, &MainWindow::onOpenImage);
     connect(m_encodeBtn, &QPushButton::clicked, this, &MainWindow::onEncodeClicked);
     connect(m_cancelBtn, &QPushButton::clicked, this, &MainWindow::onCancelClicked);
+    connect(m_replayBtn, &QPushButton::clicked, this, &MainWindow::onReplayClicked);
     connect(m_saveFicBtn, &QPushButton::clicked, this, &MainWindow::onSaveFic);
     connect(m_openFicBtn, &QPushButton::clicked, this, &MainWindow::onOpenFic);
     connect(m_saveImgBtn, &QPushButton::clicked, this, &MainWindow::onSaveReconstructed);
     connect(m_iterationsSpin, &QSpinBox::valueChanged, this, &MainWindow::onRedecodeChanged);
+    connect(m_iterDelaySpin, &QSpinBox::valueChanged, this, &MainWindow::onIterDelayChanged);
     connect(m_colorModeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onColorModeChanged);
 }
 
@@ -279,6 +299,8 @@ QString colorSpaceLabel(fic::ColorSpace cs) {
 } // namespace
 
 void MainWindow::updateSourceFromLoadedImage() {
+    stopDecodeAnimation();
+    m_decoder.reset();
     const fic::ColorSpace cs = currentColorSpace();
     const fic::qt::ColorMode mode = (cs == fic::ColorSpace::Grayscale)
         ? fic::qt::ColorMode::Grayscale
@@ -289,9 +311,11 @@ void MainWindow::updateSourceFromLoadedImage() {
     m_sourceImage = fic::qt::toImage(m_originalImage, mode);
     m_reconstructedImage = QImage();
     m_compressed = {};
+    m_lastEncodeMs = -1;
 
     m_colorModeCombo->setEnabled(true);
     m_encodeBtn->setEnabled(true);
+    m_replayBtn->setEnabled(false);
     m_saveFicBtn->setEnabled(false);
     m_saveImgBtn->setEnabled(false);
     m_progressBar->setValue(0);
@@ -309,6 +333,7 @@ void MainWindow::onEncodeClicked() {
         return;
     }
 
+    stopDecodeAnimation();
     joinWorker();
 
     fic::CompressionParams params;
@@ -362,43 +387,31 @@ void MainWindow::onEncodeClicked() {
             return;
         }
 
-        const auto t2 = std::chrono::steady_clock::now();
-        const fic::Image decoded = fic::decode(compressed, decodeIters);
-        const auto t3 = std::chrono::steady_clock::now();
-
-        const double psnr = fic::computePsnr(inputCopy, decoded);
         const auto encodeMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-        const auto decodeMs = std::chrono::duration_cast<std::chrono::milliseconds>(t3 - t2).count();
-        const QImage reconstructed = fic::qt::toQImage(decoded);
 
-        QMetaObject::invokeMethod(this, [this, jobGen, compressed = std::move(compressed), reconstructed, psnr, encodeMs, decodeMs]() mutable {
+        QMetaObject::invokeMethod(this, [this, jobGen, compressed = std::move(compressed), decodeIters, encodeMs]() mutable {
             if (jobGen != m_jobGeneration) {
                 return;
             }
             m_compressed = std::move(compressed);
-            m_reconstructedImage = reconstructed;
             setBusy(false);
             m_progressBar->setValue(100);
-
-            const QString psnrText = std::isinf(psnr) ? "Inf" : QString::number(psnr, 'f', 2);
-            m_metricsLabel->setText(
-                QString("%1x%2 (%3) | Blocks: %4 | Encode: %5 ms | Decode: %6 ms | PSNR: %7 dB")
-                    .arg(m_compressed.width)
-                    .arg(m_compressed.height)
-                    .arg(colorSpaceLabel(m_compressed.colorSpace))
-                    .arg(m_compressed.totalBlocks())
-                    .arg(encodeMs)
-                    .arg(decodeMs)
-                    .arg(psnrText));
-            statusBar()->showMessage("Done");
-            updatePreviewLabels();
+            startDecodeAnimation(decodeIters, encodeMs);
         }, Qt::QueuedConnection);
     });
 }
 
 void MainWindow::onCancelClicked() {
-    m_cancelRequested.store(true);
-    statusBar()->showMessage("Canceling...");
+    if (isBusy()) {
+        stopDecodeAnimation();
+        m_cancelRequested.store(true);
+        statusBar()->showMessage("Canceling...");
+        return;
+    }
+    if (m_decodeTimer && m_decodeTimer->isActive()) {
+        stopDecodeAnimation();
+        statusBar()->showMessage("Playback stopped");
+    }
 }
 
 void MainWindow::onRedecodeChanged() {
@@ -406,16 +419,155 @@ void MainWindow::onRedecodeChanged() {
         return;
     }
 
-    const fic::Image decoded = fic::decode(m_compressed, m_iterationsSpin->value());
-    m_reconstructedImage = fic::qt::toQImage(decoded);
-    if (m_sourceKind == SourceKind::Image && !m_sourceImage.empty()) {
-        const double psnr = fic::computePsnr(m_sourceImage, decoded);
-        const QString psnrText = std::isinf(psnr) ? "Inf" : QString::number(psnr, 'f', 2);
-        statusBar()->showMessage(QString("Re-decoded (%1 iters) | PSNR: %2 dB")
-                                     .arg(m_iterationsSpin->value())
-                                     .arg(psnrText));
+    startDecodeAnimation(m_iterationsSpin->value(), m_lastEncodeMs);
+}
+
+void MainWindow::onReplayClicked() {
+    if (isBusy() || m_compressed.empty()) {
+        return;
     }
-    updatePreviewLabels();
+
+    startDecodeAnimation(m_iterationsSpin->value(), m_lastEncodeMs);
+}
+
+void MainWindow::onIterDelayChanged(int ms) {
+    if (!m_decodeTimer || !m_decodeTimer->isActive()) {
+        return;
+    }
+    if (ms <= 0) {
+        finishDecodeAnimationImmediately();
+    } else {
+        m_decodeTimer->setInterval(ms);
+    }
+}
+
+void MainWindow::startDecodeAnimation(int totalIters, qint64 encodeMs) {
+    stopDecodeAnimation();
+    if (m_compressed.empty()) {
+        return;
+    }
+
+    m_lastEncodeMs = encodeMs;
+    m_decodeTargetIters = std::max(1, totalIters);
+    m_accumDecodeDuration = {};
+    m_decoder = std::make_unique<fic::Decoder>(m_compressed);
+    if (!m_decoder->isValid()) {
+        m_decoder.reset();
+        return;
+    }
+
+    if (m_iterDelaySpin->value() <= 0) {
+        finishDecodeAnimationImmediately();
+        return;
+    }
+
+    // Show the first iteration immediately, then advance on timer ticks.
+    onDecodeStepTick();
+    if (m_decoder && m_decoder->iteration() < m_decodeTargetIters) {
+        m_decodeTimer->start(m_iterDelaySpin->value());
+        m_cancelBtn->setEnabled(true);
+    }
+}
+
+void MainWindow::finishDecodeAnimationImmediately() {
+    stopDecodeAnimation();
+    if (!m_decoder || !m_decoder->isValid()) {
+        return;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    while (m_decoder->iteration() < m_decodeTargetIters) {
+        if (!m_decoder->stepOne()) {
+            break;
+        }
+    }
+    const fic::Image decoded = m_decoder->currentImage();
+    const auto t1 = std::chrono::steady_clock::now();
+    m_accumDecodeDuration += (t1 - t0);
+
+    m_reconstructedImage = fic::qt::toQImage(decoded);
+    m_saveImgBtn->setEnabled(!m_reconstructedImage.isNull());
+    const double psnr = (m_sourceKind == SourceKind::Image && !m_sourceImage.empty())
+        ? fic::computePsnr(m_sourceImage, decoded)
+        : -1.0;
+    const qint64 decodeMs = std::chrono::duration_cast<std::chrono::milliseconds>(m_accumDecodeDuration).count();
+    updateDecodeMetrics(psnr, decodeMs, true);
+    updateReconstructedPreview();
+}
+
+void MainWindow::stopDecodeAnimation() {
+    if (m_decodeTimer) {
+        m_decodeTimer->stop();
+    }
+    if (m_cancelBtn && !m_busy) {
+        m_cancelBtn->setEnabled(false);
+    }
+}
+
+void MainWindow::onDecodeStepTick() {
+    if (!m_decoder || !m_decoder->isValid()) {
+        stopDecodeAnimation();
+        return;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool stepped = m_decoder->stepOne();
+    if (!stepped) {
+        stopDecodeAnimation();
+        return;
+    }
+    const fic::Image decoded = m_decoder->currentImage();
+    const auto t1 = std::chrono::steady_clock::now();
+    m_accumDecodeDuration += (t1 - t0);
+
+    m_reconstructedImage = fic::qt::toQImage(decoded);
+    m_saveImgBtn->setEnabled(!m_reconstructedImage.isNull());
+    const double psnr = (m_sourceKind == SourceKind::Image && !m_sourceImage.empty())
+        ? fic::computePsnr(m_sourceImage, decoded)
+        : -1.0;
+
+    const bool finalStep = (m_decoder->iteration() >= m_decodeTargetIters);
+    if (finalStep) {
+        stopDecodeAnimation();
+    }
+    const qint64 decodeMs = std::chrono::duration_cast<std::chrono::milliseconds>(m_accumDecodeDuration).count();
+    updateDecodeMetrics(psnr, decodeMs, finalStep);
+    updateReconstructedPreview();
+}
+
+void MainWindow::updateDecodeMetrics(double psnr, qint64 decodeMs, bool finalStep) {
+    const int curIter = m_decoder ? m_decoder->iteration() : m_decodeTargetIters;
+    const QString modeText = colorSpaceLabel(m_compressed.colorSpace);
+
+    const std::size_t ficBytes = fic::serializedSizeBytes(m_compressed);
+    const double totalPixels = static_cast<double>(m_compressed.width) * static_cast<double>(m_compressed.height);
+    const double bpp = (totalPixels > 0.0) ? (static_cast<double>(ficBytes) * 8.0 / totalPixels) : 0.0;
+    const QString bppText = QString::number(bpp, 'f', 2);
+
+    QString parts = QString("%1x%2 (%3) | Blocks: %4 | Iter: %5/%6 | Bitrate: %7 bpp")
+                        .arg(m_compressed.width)
+                        .arg(m_compressed.height)
+                        .arg(modeText)
+                        .arg(m_compressed.totalBlocks())
+                        .arg(curIter)
+                        .arg(m_decodeTargetIters)
+                        .arg(bppText);
+    if (m_lastEncodeMs >= 0) {
+        parts += QString(" | Encode: %1 ms").arg(m_lastEncodeMs);
+    }
+    parts += QString(" | Decode: %1 ms").arg(decodeMs);
+    if (psnr >= 0.0) {
+        const QString psnrText = std::isinf(psnr) ? "Inf" : QString::number(psnr, 'f', 2);
+        parts += QString(" | PSNR: %1 dB").arg(psnrText);
+    }
+
+    m_metricsLabel->setText(parts);
+    statusBar()->showMessage(finalStep
+        ? QString("Done | Bitrate: %1 bpp").arg(bppText)
+        : QString("Reconstructing iteration %1 / %2... | Bitrate: %3 bpp")
+              .arg(curIter)
+              .arg(m_decodeTargetIters)
+              .arg(bppText));
 }
 
 void MainWindow::onSaveFic() {
@@ -455,28 +607,20 @@ void MainWindow::onOpenFic() {
     m_loadedImage = QImage();
     m_sourceImage = {};
     m_originalImage = QImage();
+    m_reconstructedImage = QImage();
     m_compressed = std::move(loaded);
 
     setColorModeCombo(m_compressed.colorSpace);
     m_colorModeCombo->setEnabled(false);
     m_encodeBtn->setEnabled(false);
-
-    const fic::Image decoded = fic::decode(m_compressed, m_iterationsSpin->value());
-    m_reconstructedImage = fic::qt::toQImage(decoded);
+    m_replayBtn->setEnabled(true);
     m_saveFicBtn->setEnabled(true);
-    m_saveImgBtn->setEnabled(!m_reconstructedImage.isNull());
+    m_saveImgBtn->setEnabled(false);
     m_progressBar->setValue(0);
 
-    m_metricsLabel->setText(
-        QString("Loaded .fic: %1x%2 (%3) | Range: %4 | Step: %5 | Blocks: %6")
-            .arg(m_compressed.width)
-            .arg(m_compressed.height)
-            .arg(colorSpaceLabel(m_compressed.colorSpace))
-            .arg(m_compressed.rangeSize)
-            .arg(m_compressed.domainStep)
-            .arg(m_compressed.totalBlocks()));
+    updateOriginalPreview();
     statusBar()->showMessage("Loaded: " + path);
-    updatePreviewLabels();
+    startDecodeAnimation(m_iterationsSpin->value(), -1);
 }
 
 void MainWindow::onSaveReconstructed() {
@@ -527,6 +671,11 @@ bool MainWindow::isBusy() const noexcept {
 }
 
 void MainWindow::updatePreviewLabels() {
+    updateOriginalPreview();
+    updateReconstructedPreview();
+}
+
+void MainWindow::updateOriginalPreview() {
     if (!m_originalImage.isNull()) {
         const QPixmap px = QPixmap::fromImage(m_originalImage)
                                .scaled(m_originalLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation);
@@ -535,7 +684,9 @@ void MainWindow::updatePreviewLabels() {
         m_originalLabel->clear();
         m_originalLabel->setText("No image loaded");
     }
+}
 
+void MainWindow::updateReconstructedPreview() {
     if (!m_reconstructedImage.isNull()) {
         const QPixmap px = QPixmap::fromImage(m_reconstructedImage)
                                .scaled(m_reconstructedLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation);
@@ -556,6 +707,7 @@ void MainWindow::setBusy(bool busy) {
     m_domainStepSpin->setEnabled(!busy);
     m_encodeBtn->setEnabled(!busy && hasImageSource);
     m_cancelBtn->setEnabled(busy);
+    m_replayBtn->setEnabled(!busy && !m_compressed.empty());
     m_saveFicBtn->setEnabled(!busy && !m_compressed.empty());
     m_saveImgBtn->setEnabled(!busy && !m_reconstructedImage.isNull());
 }

@@ -141,9 +141,14 @@ int main(int argc, char* argv[]) {
     if (compressed.colorSpace == fic::ColorSpace::Rgb) csName = "RGB";
     else if (compressed.colorSpace == fic::ColorSpace::YCbCr420) csName = "YCbCr420";
 
+    const std::size_t ficBytes = fic::serializedSizeBytes(compressed);
+    const double totalPixels = static_cast<double>(compressed.width) * static_cast<double>(compressed.height);
+    const double bpp = (totalPixels > 0.0) ? (static_cast<double>(ficBytes) * 8.0 / totalPixels) : 0.0;
+
     std::cout << "Encoded " << compressed.width << "x" << compressed.height
               << " (" << csName
               << ", " << compressed.totalBlocks() << " blocks)"
+              << " | bitrate=" << bpp << " bpp"
               << " | encode=" << encMs << "ms"
               << " | decode=" << decMs << "ms"
               << " | PSNR=" << psnr << " dB\n";

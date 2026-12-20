@@ -274,50 +274,33 @@ std::vector<BlockTransform> encodePlane(
     return transforms;
 }
 
-GrayImage decodePlane(
+void decodePlaneStep(
+    const GrayImage& current,
+    GrayImage& next,
     const std::vector<BlockTransform>& transforms,
-    int w,
-    int h,
     int r,
     int gridW,
     int gridH,
-    int iterations) {
+    std::vector<float>& downsampled) {
 
-    GrayImage current;
-    current.width = w;
-    current.height = h;
-    current.pixels.assign(static_cast<std::size_t>(w) * h, 128.0f);
+    for (int gy = 0; gy < gridH; ++gy) {
+        for (int gx = 0; gx < gridW; ++gx) {
+            const auto& t = transforms[static_cast<std::size_t>(gy) * gridW + gx];
+            downsampleDomain(current, t.domainX, t.domainY, r, downsampled.data());
 
-    GrayImage next;
-    next.width = w;
-    next.height = h;
-    next.pixels.resize(static_cast<std::size_t>(w) * h, 0.0f);
-
-    std::vector<float> downsampled(static_cast<std::size_t>(r) * r);
-
-    for (int iter = 0; iter < iterations; ++iter) {
-        for (int gy = 0; gy < gridH; ++gy) {
-            for (int gx = 0; gx < gridW; ++gx) {
-                const auto& t = transforms[static_cast<std::size_t>(gy) * gridW + gx];
-                downsampleDomain(current, t.domainX, t.domainY, r, downsampled.data());
-
-                const int rx = gx * r;
-                const int ry = gy * r;
-                for (int y = 0; y < r; ++y) {
-                    for (int x = 0; x < r; ++x) {
-                        int ox = 0;
-                        int oy = 0;
-                        applySymmetry(t.symmetry, x, y, r, ox, oy);
-                        const float val = t.scale * downsampled[y * r + x] + t.offset;
-                        next.at(rx + ox, ry + oy) = std::clamp(val, 0.0f, 255.0f);
-                    }
+            const int rx = gx * r;
+            const int ry = gy * r;
+            for (int y = 0; y < r; ++y) {
+                for (int x = 0; x < r; ++x) {
+                    int ox = 0;
+                    int oy = 0;
+                    applySymmetry(t.symmetry, x, y, r, ox, oy);
+                    const float val = t.scale * downsampled[y * r + x] + t.offset;
+                    next.at(rx + ox, ry + oy) = std::clamp(val, 0.0f, 255.0f);
                 }
             }
         }
-        current.pixels.swap(next.pixels);
     }
-
-    return current;
 }
 
 double computePlaneMse(const GrayImage& original, const GrayImage& reconstructed, int w, int h) noexcept {
@@ -619,34 +602,82 @@ CompressedImage encode(
     return result;
 }
 
-Image decode(const CompressedImage& compressed, int iterations) {
-    if (!compressed.hasValidShape()) {
+Decoder::Decoder(const CompressedImage& compressed)
+    : m_compressed(compressed)
+    , m_valid(compressed.hasValidShape()) {
+    if (m_valid) {
+        m_scratch.resize(static_cast<std::size_t>(m_compressed.rangeSize) * m_compressed.rangeSize);
+        reset();
+    }
+}
+
+void Decoder::reset() {
+    m_iteration = 0;
+    if (!m_valid) {
+        m_currentPlanes.clear();
+        m_nextPlanes.clear();
+        return;
+    }
+
+    const int numChannels = m_compressed.channelCount();
+    m_currentPlanes.resize(numChannels);
+    m_nextPlanes.resize(numChannels);
+    for (int c = 0; c < numChannels; ++c) {
+        const int pw = m_compressed.planeWidth(c);
+        const int ph = m_compressed.planeHeight(c);
+        const std::size_t count = static_cast<std::size_t>(pw) * ph;
+        m_currentPlanes[c].width = pw;
+        m_currentPlanes[c].height = ph;
+        m_currentPlanes[c].pixels.assign(count, 128.0f);
+        m_nextPlanes[c].width = pw;
+        m_nextPlanes[c].height = ph;
+        m_nextPlanes[c].pixels.assign(count, 0.0f);
+    }
+}
+
+bool Decoder::stepOne() {
+    if (!m_valid) {
+        return false;
+    }
+
+    const int numChannels = m_compressed.channelCount();
+    for (int c = 0; c < numChannels; ++c) {
+        decodePlaneStep(
+            m_currentPlanes[c],
+            m_nextPlanes[c],
+            m_compressed.channels[c],
+            m_compressed.rangeSize,
+            m_compressed.gridWidth(c),
+            m_compressed.gridHeight(c),
+            m_scratch);
+        m_currentPlanes[c].pixels.swap(m_nextPlanes[c].pixels);
+    }
+    ++m_iteration;
+    return true;
+}
+
+Image Decoder::currentImage() const {
+    if (!m_valid) {
         return {};
     }
-
-    const int iters = std::max(1, iterations);
-    const int numChannels = compressed.channelCount();
-
-    std::vector<GrayImage> planes;
-    planes.reserve(numChannels);
-    for (int c = 0; c < numChannels; ++c) {
-        planes.push_back(decodePlane(
-            compressed.channels[c],
-            compressed.planeWidth(c),
-            compressed.planeHeight(c),
-            compressed.rangeSize,
-            compressed.gridWidth(c),
-            compressed.gridHeight(c),
-            iters));
+    if (m_compressed.colorSpace == ColorSpace::YCbCr420) {
+        return yCbCr420ToRgb(m_currentPlanes[0], m_currentPlanes[1], m_currentPlanes[2]);
     }
-
-    if (compressed.colorSpace == ColorSpace::YCbCr420) {
-        return yCbCr420ToRgb(planes[0], planes[1], planes[2]);
-    }
-
     Image result;
-    result.channels = std::move(planes);
+    result.channels = m_currentPlanes;
     return result;
+}
+
+Image decode(const CompressedImage& compressed, int iterations) {
+    Decoder decoder(compressed);
+    if (!decoder.isValid()) {
+        return {};
+    }
+    const int iters = std::max(1, iterations);
+    for (int iter = 0; iter < iters; ++iter) {
+        decoder.stepOne();
+    }
+    return decoder.currentImage();
 }
 
 double computePsnr(const Image& original, const Image& reconstructed) {
@@ -674,6 +705,28 @@ double computePsnr(const Image& original, const Image& reconstructed) {
         return std::numeric_limits<double>::infinity();
     }
     return 10.0 * std::log10((255.0 * 255.0) / mse);
+}
+
+std::size_t serializedSizeBytes(const CompressedImage& data) noexcept {
+    if (!data.hasValidHeader()) {
+        return 0;
+    }
+
+    const bool isSingleChannel = (data.channelCount() == 1);
+    const bool isRgb = (data.channelCount() == 3 && data.colorSpace == ColorSpace::Rgb);
+
+    // Common header: magic (4) + version/width/height/range/domain/step (6 * 4 = 24)
+    std::size_t bytes = sizeof(kMagic) + 6 * sizeof(std::uint32_t);
+    if (isSingleChannel) {
+        bytes += sizeof(std::uint32_t); // count
+    } else if (isRgb) {
+        bytes += sizeof(std::uint32_t) + static_cast<std::size_t>(data.channelCount()) * sizeof(std::uint32_t);
+    } else {
+        bytes += sizeof(std::uint8_t) + sizeof(std::uint32_t)
+            + static_cast<std::size_t>(data.channelCount()) * sizeof(std::uint32_t);
+    }
+    bytes += data.totalBlocks() * kTransformSerializedBytes;
+    return bytes;
 }
 
 bool saveCompressed(const CompressedImage& data, const std::string& path, std::string* errorOut) {

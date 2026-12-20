@@ -7,14 +7,21 @@
 #include <QMainWindow>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <memory>
 #include <thread>
+
+namespace fic {
+class Decoder;
+}
 
 class QComboBox;
 class QLabel;
 class QProgressBar;
 class QPushButton;
 class QSpinBox;
+class QTimer;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -34,6 +41,9 @@ private slots:
     void onOpenFic();
     void onSaveReconstructed();
     void onRedecodeChanged();
+    void onReplayClicked();
+    void onIterDelayChanged(int ms);
+    void onDecodeStepTick();
     void onColorModeChanged();
 
 private:
@@ -46,10 +56,16 @@ private:
     void buildUi();
     bool promptHeaderlessRawDialog(const QString& path, QImage& out, QString* errorOut);
     void updateSourceFromLoadedImage();
+    void startDecodeAnimation(int totalIters, qint64 encodeMs);
+    void finishDecodeAnimationImmediately();
+    void stopDecodeAnimation();
+    void updateDecodeMetrics(double psnr, qint64 decodeMs, bool finalStep);
     void setColorModeCombo(fic::ColorSpace mode);
     [[nodiscard]] fic::ColorSpace currentColorSpace() const;
     [[nodiscard]] bool isBusy() const noexcept;
     void updatePreviewLabels();
+    void updateOriginalPreview();
+    void updateReconstructedPreview();
     void setBusy(bool busy);
     void joinWorker();
 
@@ -62,10 +78,12 @@ private:
     QComboBox* m_rangeSizeCombo = nullptr;
     QSpinBox* m_domainStepSpin = nullptr;
     QSpinBox* m_iterationsSpin = nullptr;
+    QSpinBox* m_iterDelaySpin = nullptr;
 
     QPushButton* m_openBtn = nullptr;
     QPushButton* m_encodeBtn = nullptr;
     QPushButton* m_cancelBtn = nullptr;
+    QPushButton* m_replayBtn = nullptr;
     QPushButton* m_saveFicBtn = nullptr;
     QPushButton* m_openFicBtn = nullptr;
     QPushButton* m_saveImgBtn = nullptr;
@@ -76,6 +94,12 @@ private:
     fic::CompressedImage m_compressed;
     QImage m_originalImage;
     QImage m_reconstructedImage;
+
+    QTimer* m_decodeTimer = nullptr;
+    std::unique_ptr<fic::Decoder> m_decoder;
+    int m_decodeTargetIters = 0;
+    qint64 m_lastEncodeMs = -1;
+    std::chrono::steady_clock::duration m_accumDecodeDuration{};
 
     bool m_busy = false;
     int m_lastCompletedBlocks = 0;
