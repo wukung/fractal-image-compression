@@ -10,7 +10,7 @@ set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTORCC ON)
 
 find_package(Threads REQUIRED)
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Test)
 
 # Core codec library (no Qt dependency so it can be reused by CLI/GPU backends)
 add_library(fic_core STATIC
@@ -73,16 +73,33 @@ target_link_libraries(fic_cli
 
 # Unit tests
 enable_testing()
-add_executable(fic_tests
+
+# Pure C++20 core tests (no Qt dependency)
+add_executable(fic_core_tests
     tests/test_codec.cpp
 )
 
-target_compile_options(fic_tests PRIVATE ${FIC_WARN_FLAGS})
+target_compile_options(fic_core_tests PRIVATE ${FIC_WARN_FLAGS})
 
-target_link_libraries(fic_tests
+target_link_libraries(fic_core_tests
+    PRIVATE
+        fic_core
+)
+
+add_test(NAME fic_core_tests COMMAND fic_core_tests)
+
+# Qt6::Test suite for ImageConv and ImageIO
+add_executable(fic_qt_tests
+    tests/test_qt_io.cpp
+)
+
+target_compile_options(fic_qt_tests PRIVATE ${FIC_WARN_FLAGS})
+
+target_link_libraries(fic_qt_tests
     PRIVATE
         fic_core
         Qt6::Gui
+        Qt6::Test
 )
 
-add_test(NAME fic_tests COMMAND fic_tests)
+add_test(NAME fic_qt_tests COMMAND fic_qt_tests)
