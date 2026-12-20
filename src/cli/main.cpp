@@ -5,24 +5,45 @@
 #include <QImage>
 #include <QStringList>
 
+#include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
 
 namespace {
+
+bool parseStrictPositiveInt(const char* text, int& out) {
+    if (!text || text[0] == '\0') {
+        return false;
+    }
+    for (const char* p = text; *p != '\0'; ++p) {
+        if (!std::isdigit(static_cast<unsigned char>(*p))) {
+            return false;
+        }
+    }
+    char* end = nullptr;
+    const unsigned long val = std::strtoul(text, &end, 10);
+    if (end == text || *end != '\0' || val == 0 || val > static_cast<unsigned long>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+    out = static_cast<int>(val);
+    return true;
+}
 
 bool parseRawSpec(const QString& spec, int& width, int& height, int& channels) {
     const QStringList parts = spec.split('x', Qt::KeepEmptyParts, Qt::CaseInsensitive);
     if (parts.size() != 3) {
         return false;
     }
-    bool okW = false;
-    bool okH = false;
-    bool okC = false;
-    width = parts[0].toInt(&okW);
-    height = parts[1].toInt(&okH);
-    channels = parts[2].toInt(&okC);
-    return okW && okH && okC && width > 0 && height > 0 && (channels == 1 || channels == 3);
+    const QByteArray wBytes = parts[0].toLatin1();
+    const QByteArray hBytes = parts[1].toLatin1();
+    const QByteArray cBytes = parts[2].toLatin1();
+    return parseStrictPositiveInt(wBytes.constData(), width)
+        && parseStrictPositiveInt(hBytes.constData(), height)
+        && parseStrictPositiveInt(cBytes.constData(), channels)
+        && (channels == 1 || channels == 3);
 }
 
 void printUsage() {
@@ -59,12 +80,10 @@ int main(int argc, char* argv[]) {
 
     fic::CompressionParams params;
     int decodeIters = 10;
-    try {
-        if (argc >= argIdx + 3) params.rangeSize = std::stoi(argv[argIdx + 2]);
-        if (argc >= argIdx + 4) params.domainStep = std::stoi(argv[argIdx + 3]);
-        if (argc >= argIdx + 5) decodeIters = std::stoi(argv[argIdx + 4]);
-    } catch (const std::exception& e) {
-        std::cerr << "Invalid numeric argument: " << e.what() << "\n";
+    if ((argc >= argIdx + 3 && !parseStrictPositiveInt(argv[argIdx + 2], params.rangeSize))
+        || (argc >= argIdx + 4 && !parseStrictPositiveInt(argv[argIdx + 3], params.domainStep))
+        || (argc >= argIdx + 5 && !parseStrictPositiveInt(argv[argIdx + 4], decodeIters))) {
+        std::cerr << "Invalid numeric argument (expected positive integer).\n";
         return 1;
     }
 

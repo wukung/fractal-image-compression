@@ -169,75 +169,10 @@ void MainWindow::onOpenImage() {
     }
 
     if (!openedByReader && fic::qt::isHeaderlessRawExtension(path)) {
-        const qint64 fileSize = QFileInfo(path).size();
-        if (fileSize <= 0) {
-            QMessageBox::warning(this, "Error", "Raw file is empty or unreadable:\n" + path);
-            return;
-        }
-
-        constexpr qint64 kMaxDim = 65535;
-        int guessW = 512;
-        int guessH = 512;
-        int guessChannels = 1;
-
-        auto tryGuessSquare = [&](qint64 bytes, int ch) -> bool {
-            if (bytes <= 0 || (bytes % ch) != 0) {
-                return false;
+        if (!promptHeaderlessRawDialog(path, loaded, &err)) {
+            if (!err.isEmpty()) {
+                QMessageBox::warning(this, "Error", err);
             }
-            const qint64 pixels = bytes / ch;
-            if (pixels > kMaxDim * kMaxDim) {
-                return false;
-            }
-            const qint64 side = static_cast<qint64>(std::llround(std::sqrt(static_cast<double>(pixels))));
-            if (side >= 1 && side <= kMaxDim && side * side == pixels) {
-                guessW = static_cast<int>(side);
-                guessH = static_cast<int>(side);
-                guessChannels = ch;
-                return true;
-            }
-            return false;
-        };
-        if (!tryGuessSquare(fileSize, 1)) {
-            tryGuessSquare(fileSize, 3);
-        }
-
-        QDialog dialog(this);
-        dialog.setWindowTitle("Open Raw Pixel Data");
-        auto* form = new QFormLayout(&dialog);
-
-        auto* widthSpin = new QSpinBox(&dialog);
-        widthSpin->setRange(1, static_cast<int>(kMaxDim));
-        widthSpin->setValue(guessW);
-
-        auto* heightSpin = new QSpinBox(&dialog);
-        heightSpin->setRange(1, static_cast<int>(kMaxDim));
-        heightSpin->setValue(guessH);
-
-        auto* channelCombo = new QComboBox(&dialog);
-        channelCombo->addItem("Grayscale (8-bit)", 1);
-        channelCombo->addItem("RGB interleaved (8-bit)", 3);
-        const int chIdx = channelCombo->findData(guessChannels);
-        if (chIdx >= 0) {
-            channelCombo->setCurrentIndex(chIdx);
-        }
-
-        form->addRow("File Size:", new QLabel(QString("%1 bytes").arg(fileSize), &dialog));
-        form->addRow("Width:", widthSpin);
-        form->addRow("Height:", heightSpin);
-        form->addRow("Channels:", channelCombo);
-
-        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-        form->addRow(buttons);
-
-        if (dialog.exec() != QDialog::Accepted) {
-            return;
-        }
-
-        if (!fic::qt::loadRawImageFile(
-                path, widthSpin->value(), heightSpin->value(), channelCombo->currentData().toInt(), loaded, &err)) {
-            QMessageBox::warning(this, "Error", err);
             return;
         }
     } else if (!openedByReader && !fic::qt::loadImageFile(path, loaded, &err)) {
@@ -250,6 +185,78 @@ void MainWindow::onOpenImage() {
     setColorModeCombo(loaded.isGrayscale() ? fic::qt::ColorMode::Grayscale : fic::qt::ColorMode::Rgb);
     updateSourceFromLoadedImage();
     statusBar()->showMessage(path);
+}
+
+bool MainWindow::promptHeaderlessRawDialog(const QString& path, QImage& out, QString* errorOut) {
+    const qint64 fileSize = QFileInfo(path).size();
+    if (fileSize <= 0) {
+        if (errorOut) *errorOut = "Raw file is empty or unreadable:\n" + path;
+        return false;
+    }
+
+    constexpr qint64 kMaxDim = 65535;
+    int guessW = 512;
+    int guessH = 512;
+    int guessChannels = 1;
+
+    auto tryGuessSquare = [&](qint64 bytes, int ch) -> bool {
+        if (bytes <= 0 || (bytes % ch) != 0) {
+            return false;
+        }
+        const qint64 pixels = bytes / ch;
+        if (pixels > kMaxDim * kMaxDim) {
+            return false;
+        }
+        const qint64 side = static_cast<qint64>(std::llround(std::sqrt(static_cast<double>(pixels))));
+        if (side >= 1 && side <= kMaxDim && side * side == pixels) {
+            guessW = static_cast<int>(side);
+            guessH = static_cast<int>(side);
+            guessChannels = ch;
+            return true;
+        }
+        return false;
+    };
+    if (!tryGuessSquare(fileSize, 1)) {
+        tryGuessSquare(fileSize, 3);
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle("Open Raw Pixel Data");
+    auto* form = new QFormLayout(&dialog);
+
+    auto* widthSpin = new QSpinBox(&dialog);
+    widthSpin->setRange(1, static_cast<int>(kMaxDim));
+    widthSpin->setValue(guessW);
+
+    auto* heightSpin = new QSpinBox(&dialog);
+    heightSpin->setRange(1, static_cast<int>(kMaxDim));
+    heightSpin->setValue(guessH);
+
+    auto* channelCombo = new QComboBox(&dialog);
+    channelCombo->addItem("Grayscale (8-bit)", 1);
+    channelCombo->addItem("RGB interleaved (8-bit)", 3);
+    const int chIdx = channelCombo->findData(guessChannels);
+    if (chIdx >= 0) {
+        channelCombo->setCurrentIndex(chIdx);
+    }
+
+    form->addRow("File Size:", new QLabel(QString("%1 bytes").arg(fileSize), &dialog));
+    form->addRow("Width:", widthSpin);
+    form->addRow("Height:", heightSpin);
+    form->addRow("Channels:", channelCombo);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    form->addRow(buttons);
+
+    if (dialog.exec() != QDialog::Accepted) {
+        if (errorOut) errorOut->clear();
+        return false;
+    }
+
+    return fic::qt::loadRawImageFile(
+        path, widthSpin->value(), heightSpin->value(), channelCombo->currentData().toInt(), out, errorOut);
 }
 
 void MainWindow::onColorModeChanged() {
@@ -297,18 +304,22 @@ void MainWindow::onEncodeClicked() {
     const fic::Image inputCopy = m_sourceImage;
     m_cancelRequested.store(false);
     m_lastCompletedBlocks = 0;
+    const std::uint64_t jobGen = ++m_jobGeneration;
     setBusy(true);
     m_progressBar->setValue(0);
     statusBar()->showMessage("Encoding...");
 
-    m_worker = std::thread([this, inputCopy, params, decodeIters]() {
+    m_worker = std::thread([this, inputCopy, params, decodeIters, jobGen]() {
         const auto t0 = std::chrono::steady_clock::now();
         auto compressed = fic::encode(
             inputCopy,
             params,
-            [this](int done, int total) {
+            [this, jobGen](int done, int total) {
                 const int pct = total > 0 ? static_cast<int>(100.0 * done / total) : 0;
-                QMetaObject::invokeMethod(this, [this, pct, done, total]() {
+                QMetaObject::invokeMethod(this, [this, jobGen, pct, done, total]() {
+                    if (jobGen != m_jobGeneration) {
+                        return;
+                    }
                     const int monotonicDone = std::max(m_lastCompletedBlocks, done);
                     const int monotonicPct = std::max(m_progressBar->value(), pct);
                     m_lastCompletedBlocks = monotonicDone;
@@ -322,7 +333,10 @@ void MainWindow::onEncodeClicked() {
 
         if (m_cancelRequested.load() || compressed.empty()) {
             const bool wasCanceled = m_cancelRequested.load();
-            QMetaObject::invokeMethod(this, [this, wasCanceled]() {
+            QMetaObject::invokeMethod(this, [this, jobGen, wasCanceled]() {
+                if (jobGen != m_jobGeneration) {
+                    return;
+                }
                 setBusy(false);
                 m_progressBar->setValue(0);
                 statusBar()->showMessage(wasCanceled ? "Canceled" : "Encoding failed");
@@ -339,7 +353,10 @@ void MainWindow::onEncodeClicked() {
         const auto decodeMs = std::chrono::duration_cast<std::chrono::milliseconds>(t3 - t2).count();
         const QImage reconstructed = fic::qt::toQImage(decoded);
 
-        QMetaObject::invokeMethod(this, [this, compressed = std::move(compressed), reconstructed, psnr, encodeMs, decodeMs]() mutable {
+        QMetaObject::invokeMethod(this, [this, jobGen, compressed = std::move(compressed), reconstructed, psnr, encodeMs, decodeMs]() mutable {
+            if (jobGen != m_jobGeneration) {
+                return;
+            }
             m_compressed = std::move(compressed);
             m_reconstructedImage = reconstructed;
             setBusy(false);
@@ -466,13 +483,10 @@ void MainWindow::onSaveReconstructed() {
     }
 
     if (QFileInfo(path).suffix().isEmpty()) {
-        if (selectedFilter.startsWith("JPEG")) path += ".jpg";
-        else if (selectedFilter.startsWith("TIFF")) path += ".tif";
-        else if (selectedFilter.startsWith("WebP")) path += ".webp";
-        else if (selectedFilter.startsWith("BMP")) path += ".bmp";
-        else if (selectedFilter.startsWith("PPM")) path += ".ppm";
-        else if (selectedFilter.startsWith("PGM")) path += ".pgm";
-        else path += ".png";
+        const QString defaultExt = fic::qt::defaultExtensionForFilter(selectedFilter);
+        if (!defaultExt.isEmpty()) {
+            path += "." + defaultExt;
+        }
     }
 
     QString err;

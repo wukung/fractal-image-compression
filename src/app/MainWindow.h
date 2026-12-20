@@ -7,6 +7,7 @@
 #include <QMainWindow>
 
 #include <atomic>
+#include <cstdint>
 #include <thread>
 
 class QComboBox;
@@ -43,6 +44,7 @@ private:
     };
 
     void buildUi();
+    bool promptHeaderlessRawDialog(const QString& path, QImage& out, QString* errorOut);
     void updateSourceFromLoadedImage();
     void setColorModeCombo(fic::qt::ColorMode mode);
     [[nodiscard]] fic::qt::ColorMode currentColorMode() const;
@@ -77,6 +79,7 @@ private:
 
     bool m_busy = false;
     int m_lastCompletedBlocks = 0;
+    std::uint64_t m_jobGeneration = 0;
     std::atomic<bool> m_cancelRequested{false};
     std::thread m_worker;
 };

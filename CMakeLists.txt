@@ -30,9 +30,15 @@ target_link_libraries(fic_core
 )
 
 if(MSVC)
-    target_compile_options(fic_core PRIVATE /W4 /O2)
+    set(FIC_WARN_FLAGS /W4)
 else()
-    target_compile_options(fic_core PRIVATE -Wall -Wextra -Wpedantic)
+    set(FIC_WARN_FLAGS -Wall -Wextra -Wpedantic)
+endif()
+
+if(MSVC)
+    target_compile_options(fic_core PRIVATE ${FIC_WARN_FLAGS} /O2)
+else()
+    target_compile_options(fic_core PRIVATE ${FIC_WARN_FLAGS})
 endif()
 
 # Qt6 desktop GUI application
@@ -41,6 +47,8 @@ add_executable(fic_gui
     src/app/MainWindow.cpp
     src/app/MainWindow.h
 )
+
+target_compile_options(fic_gui PRIVATE ${FIC_WARN_FLAGS})
 
 target_link_libraries(fic_gui
     PRIVATE
@@ -55,6 +63,8 @@ add_executable(fic_cli
     src/cli/main.cpp
 )
 
+target_compile_options(fic_cli PRIVATE ${FIC_WARN_FLAGS})
+
 target_link_libraries(fic_cli
     PRIVATE
         fic_core
@@ -66,6 +76,8 @@ enable_testing()
 add_executable(fic_tests
     tests/test_codec.cpp
 )
+
+target_compile_options(fic_tests PRIVATE ${FIC_WARN_FLAGS})
 
 target_link_libraries(fic_tests
     PRIVATE

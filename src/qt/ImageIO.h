@@ -104,23 +104,29 @@ inline bool loadRawImageFile(
         return false;
     }
 
-    const std::size_t rowBytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(channels);
-    if (rowBytes > static_cast<std::size_t>(std::numeric_limits<qint64>::max())
-        || static_cast<std::size_t>(image.bytesPerLine()) < rowBytes) {
+    const std::uint64_t rowBytes64 = w * c;
+    if (rowBytes64 > static_cast<std::uint64_t>(std::numeric_limits<qint64>::max())
+        || static_cast<std::uint64_t>(image.bytesPerLine()) < rowBytes64) {
         if (errorOut) {
             *errorOut = QStringLiteral("Raw image row size exceeds supported buffer stride.");
         }
         return false;
     }
 
-    const qint64 rowBytesSigned = static_cast<qint64>(rowBytes);
+    const qint64 rowBytesSigned = static_cast<qint64>(rowBytes64);
     for (int y = 0; y < height; ++y) {
-        const qint64 got = file.read(reinterpret_cast<char*>(image.scanLine(y)), rowBytesSigned);
-        if (got != rowBytesSigned) {
-            if (errorOut) {
-                *errorOut = QStringLiteral("Failed to read complete raw file data.");
+        char* dst = reinterpret_cast<char*>(image.scanLine(y));
+        qint64 remaining = rowBytesSigned;
+        while (remaining > 0) {
+            const qint64 got = file.read(dst, remaining);
+            if (got <= 0) {
+                if (errorOut) {
+                    *errorOut = QStringLiteral("Failed to read complete raw file data.");
+                }
+                return false;
             }
-            return false;
+            dst += got;
+            remaining -= got;
         }
     }
 
@@ -188,6 +194,25 @@ inline QString buildOpenFileFilter() {
         .arg(patterns.join(' '));
 }
 
+struct SaveFormatEntry {
+    const char* label;
+    const char* ext;
+    const char* altExt; // optional secondary alias for QImageWriter query
+};
+
+inline const QList<SaveFormatEntry>& saveFormatEntries() {
+    static const QList<SaveFormatEntry> kEntries = {
+        {"PNG (*.png)",         "png",  nullptr},
+        {"JPEG (*.jpg *.jpeg)", "jpg",  "jpeg"},
+        {"TIFF (*.tif *.tiff)", "tif",  "tiff"},
+        {"WebP (*.webp)",       "webp", nullptr},
+        {"BMP (*.bmp)",         "bmp",  nullptr},
+        {"PPM (*.ppm)",         "ppm",  nullptr},
+        {"PGM (*.pgm)",         "pgm",  nullptr},
+    };
+    return kEntries;
+}
+
 inline QString buildSaveFileFilter() {
     QSet<QString> writable;
     for (const QByteArray& rawFmt : QImageWriter::supportedImageFormats()) {
@@ -195,15 +220,23 @@ inline QString buildSaveFileFilter() {
     }
 
     QStringList filters;
-    if (writable.contains("png")) filters.append("PNG (*.png)");
-    if (writable.contains("jpg") || writable.contains("jpeg")) filters.append("JPEG (*.jpg *.jpeg)");
-    if (writable.contains("tif") || writable.contains("tiff")) filters.append("TIFF (*.tif *.tiff)");
-    if (writable.contains("webp")) filters.append("WebP (*.webp)");
-    if (writable.contains("bmp")) filters.append("BMP (*.bmp)");
-    if (writable.contains("ppm")) filters.append("PPM (*.ppm)");
-    if (writable.contains("pgm")) filters.append("PGM (*.pgm)");
+    for (const auto& entry : saveFormatEntries()) {
+        if (writable.contains(QString::fromLatin1(entry.ext))
+            || (entry.altExt && writable.contains(QString::fromLatin1(entry.altExt)))) {
+            filters.append(QString::fromLatin1(entry.label));
+        }
+    }
     filters.append("All Files (*)");
     return filters.join(";;");
+}
+
+inline QString defaultExtensionForFilter(const QString& selectedFilter) {
+    for (const auto& entry : saveFormatEntries()) {
+        if (selectedFilter == QString::fromLatin1(entry.label)) {
+            return QString::fromLatin1(entry.ext);
+        }
+    }
+    return {};
 }
 
 } // namespace fic::qt
