@@ -48,26 +48,35 @@ bool parseRawSpec(const QString& spec, int& width, int& height, int& channels) {
 
 void printUsage() {
     std::cerr
-        << "Usage: fic_cli <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
-        << "       fic_cli --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n";
+        << "Usage: fic_cli [--ycbcr] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
+        << "       fic_cli [--ycbcr] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n";
 }
 
 } // namespace
 
 int main(int argc, char* argv[]) {
     int argIdx = 1;
+    bool useYCbCr = false;
     bool isRaw = false;
     int rawW = 0;
     int rawH = 0;
     int rawC = 0;
 
-    if (argc >= 2 && std::string(argv[1]) == "--raw") {
-        if (argc < 5 || !parseRawSpec(QString::fromLocal8Bit(argv[2]), rawW, rawH, rawC)) {
-            printUsage();
-            return 1;
+    while (argIdx < argc) {
+        const std::string arg = argv[argIdx];
+        if (arg == "--ycbcr") {
+            useYCbCr = true;
+            ++argIdx;
+        } else if (arg == "--raw") {
+            if (argIdx + 1 >= argc || !parseRawSpec(QString::fromLocal8Bit(argv[argIdx + 1]), rawW, rawH, rawC)) {
+                printUsage();
+                return 1;
+            }
+            isRaw = true;
+            argIdx += 2;
+        } else {
+            break;
         }
-        isRaw = true;
-        argIdx = 3;
     }
 
     if (argc < argIdx + 2) {
@@ -99,6 +108,9 @@ int main(int argc, char* argv[]) {
 
     const auto mode = inputImage.isGrayscale() ? fic::qt::ColorMode::Grayscale : fic::qt::ColorMode::Rgb;
     const fic::Image src = fic::qt::toImage(inputImage, mode);
+    if (useYCbCr && src.channelCount() == 3) {
+        params.colorSpace = fic::ColorSpace::YCbCr420;
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
     const fic::CompressedImage compressed = fic::encode(src, params);
@@ -125,8 +137,12 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    const char* csName = "Gray";
+    if (compressed.colorSpace == fic::ColorSpace::Rgb) csName = "RGB";
+    else if (compressed.colorSpace == fic::ColorSpace::YCbCr420) csName = "YCbCr420";
+
     std::cout << "Encoded " << compressed.width << "x" << compressed.height
-              << " (" << (compressed.channelCount() == 1 ? "Gray" : "RGB")
+              << " (" << csName
               << ", " << compressed.totalBlocks() << " blocks)"
               << " | encode=" << encMs << "ms"
               << " | decode=" << decMs << "ms"

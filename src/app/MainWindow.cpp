@@ -52,8 +52,9 @@ void MainWindow::buildUi() {
     m_openFicBtn = new QPushButton("Open .fic", controlsBox);
 
     m_colorModeCombo = new QComboBox(controlsBox);
-    m_colorModeCombo->addItem("RGB", static_cast<int>(fic::qt::ColorMode::Rgb));
-    m_colorModeCombo->addItem("Grayscale", static_cast<int>(fic::qt::ColorMode::Grayscale));
+    m_colorModeCombo->addItem("RGB", static_cast<int>(fic::ColorSpace::Rgb));
+    m_colorModeCombo->addItem("YCbCr 4:2:0", static_cast<int>(fic::ColorSpace::YCbCr420));
+    m_colorModeCombo->addItem("Grayscale", static_cast<int>(fic::ColorSpace::Grayscale));
     m_colorModeCombo->setEnabled(false);
 
     m_rangeSizeCombo = new QComboBox(controlsBox);
@@ -182,7 +183,7 @@ void MainWindow::onOpenImage() {
 
     m_sourceKind = SourceKind::Image;
     m_loadedImage = loaded;
-    setColorModeCombo(loaded.isGrayscale() ? fic::qt::ColorMode::Grayscale : fic::qt::ColorMode::Rgb);
+    setColorModeCombo(loaded.isGrayscale() ? fic::ColorSpace::Grayscale : fic::ColorSpace::YCbCr420);
     updateSourceFromLoadedImage();
     statusBar()->showMessage(path);
 }
@@ -266,8 +267,22 @@ void MainWindow::onColorModeChanged() {
     updateSourceFromLoadedImage();
 }
 
+namespace {
+QString colorSpaceLabel(fic::ColorSpace cs) {
+    switch (cs) {
+    case fic::ColorSpace::Grayscale: return "Grayscale";
+    case fic::ColorSpace::Rgb:       return "RGB";
+    case fic::ColorSpace::YCbCr420:  return "YCbCr 4:2:0";
+    }
+    return "Unknown";
+}
+} // namespace
+
 void MainWindow::updateSourceFromLoadedImage() {
-    const fic::qt::ColorMode mode = currentColorMode();
+    const fic::ColorSpace cs = currentColorSpace();
+    const fic::qt::ColorMode mode = (cs == fic::ColorSpace::Grayscale)
+        ? fic::qt::ColorMode::Grayscale
+        : fic::qt::ColorMode::Rgb;
     m_originalImage = (mode == fic::qt::ColorMode::Grayscale)
         ? m_loadedImage.convertToFormat(QImage::Format_Grayscale8)
         : m_loadedImage.convertToFormat(QImage::Format_RGB888);
@@ -285,7 +300,7 @@ void MainWindow::updateSourceFromLoadedImage() {
         QString("Loaded %1 x %2 px (%3)")
             .arg(m_originalImage.width())
             .arg(m_originalImage.height())
-            .arg(mode == fic::qt::ColorMode::Grayscale ? "Grayscale" : "RGB"));
+            .arg(colorSpaceLabel(cs)));
     updatePreviewLabels();
 }
 
@@ -299,6 +314,7 @@ void MainWindow::onEncodeClicked() {
     fic::CompressionParams params;
     params.rangeSize = m_rangeSizeCombo->currentData().toInt();
     params.domainStep = m_domainStepSpin->value();
+    params.colorSpace = currentColorSpace();
     const int decodeIters = m_iterationsSpin->value();
 
     const fic::Image inputCopy = m_sourceImage;
@@ -339,7 +355,9 @@ void MainWindow::onEncodeClicked() {
                 }
                 setBusy(false);
                 m_progressBar->setValue(0);
-                statusBar()->showMessage(wasCanceled ? "Canceled" : "Encoding failed");
+                statusBar()->showMessage(wasCanceled
+                    ? "Canceled"
+                    : "Encoding failed (image may be too small for selected mode; try RGB)");
             }, Qt::QueuedConnection);
             return;
         }
@@ -363,12 +381,11 @@ void MainWindow::onEncodeClicked() {
             m_progressBar->setValue(100);
 
             const QString psnrText = std::isinf(psnr) ? "Inf" : QString::number(psnr, 'f', 2);
-            const QString modeText = (m_compressed.channelCount() == 1) ? "Gray" : "RGB";
             m_metricsLabel->setText(
                 QString("%1x%2 (%3) | Blocks: %4 | Encode: %5 ms | Decode: %6 ms | PSNR: %7 dB")
                     .arg(m_compressed.width)
                     .arg(m_compressed.height)
-                    .arg(modeText)
+                    .arg(colorSpaceLabel(m_compressed.colorSpace))
                     .arg(m_compressed.totalBlocks())
                     .arg(encodeMs)
                     .arg(decodeMs)
@@ -440,10 +457,7 @@ void MainWindow::onOpenFic() {
     m_originalImage = QImage();
     m_compressed = std::move(loaded);
 
-    const fic::qt::ColorMode mode = (m_compressed.channelCount() == 1)
-        ? fic::qt::ColorMode::Grayscale
-        : fic::qt::ColorMode::Rgb;
-    setColorModeCombo(mode);
+    setColorModeCombo(m_compressed.colorSpace);
     m_colorModeCombo->setEnabled(false);
     m_encodeBtn->setEnabled(false);
 
@@ -453,12 +467,11 @@ void MainWindow::onOpenFic() {
     m_saveImgBtn->setEnabled(!m_reconstructedImage.isNull());
     m_progressBar->setValue(0);
 
-    const QString modeText = (mode == fic::qt::ColorMode::Grayscale) ? "Gray" : "RGB";
     m_metricsLabel->setText(
         QString("Loaded .fic: %1x%2 (%3) | Range: %4 | Step: %5 | Blocks: %6")
             .arg(m_compressed.width)
             .arg(m_compressed.height)
-            .arg(modeText)
+            .arg(colorSpaceLabel(m_compressed.colorSpace))
             .arg(m_compressed.rangeSize)
             .arg(m_compressed.domainStep)
             .arg(m_compressed.totalBlocks()));
@@ -497,7 +510,7 @@ void MainWindow::onSaveReconstructed() {
     statusBar()->showMessage("Saved: " + path);
 }
 
-void MainWindow::setColorModeCombo(fic::qt::ColorMode mode) {
+void MainWindow::setColorModeCombo(fic::ColorSpace mode) {
     const int idx = m_colorModeCombo->findData(static_cast<int>(mode));
     if (idx >= 0) {
         const QSignalBlocker blocker(m_colorModeCombo);
@@ -505,8 +518,8 @@ void MainWindow::setColorModeCombo(fic::qt::ColorMode mode) {
     }
 }
 
-fic::qt::ColorMode MainWindow::currentColorMode() const {
-    return static_cast<fic::qt::ColorMode>(m_colorModeCombo->currentData().toInt());
+fic::ColorSpace MainWindow::currentColorSpace() const {
+    return static_cast<fic::ColorSpace>(m_colorModeCombo->currentData().toInt());
 }
 
 bool MainWindow::isBusy() const noexcept {

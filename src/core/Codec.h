@@ -13,8 +13,8 @@ namespace fic {
 // and enforce monotonicity.
 using ProgressCallback = std::function<void(int completedBlocks, int totalBlocks)>;
 
-// Encodes a 1-channel (grayscale) or 3-channel (planar RGB) image using a
-// precomputed 1D domain block pool per plane (space-for-time optimization).
+// Encodes a 1-channel (grayscale) or 3-channel (planar RGB / YCbCr 4:2:0) image
+// using a precomputed 1D domain block pool per plane (space-for-time optimization).
 CompressedImage encode(
     const Image& input,
     const CompressionParams& params,
@@ -30,10 +30,11 @@ Image decode(
 // overlapping top-left region.
 double computePsnr(const Image& original, const Image& reconstructed);
 
-// Saves a 1-channel image as .fic v1 (grayscale) or a 3-channel image as .fic v2 (RGB).
+// Saves a 1-channel image as .fic v1 (grayscale), a 3-channel RGB image as .fic v2,
+// or a YCbCr 4:2:0 image as .fic v3.
 bool saveCompressed(const CompressedImage& data, const std::string& path, std::string* errorOut = nullptr);
 
-// Loads both .fic v1 (returned as 1-channel) and .fic v2 (1- or 3-channel).
+// Loads .fic v1 (grayscale), v2 (RGB), and v3 (explicit ColorSpace, including YCbCr 4:2:0).
 bool loadCompressed(const std::string& path, CompressedImage& out, std::string* errorOut = nullptr);
 
 } // namespace fic

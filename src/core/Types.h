@@ -67,11 +67,18 @@ struct Image {
     }
 };
 
+enum class ColorSpace : std::uint8_t {
+    Grayscale = 0,
+    Rgb = 1,
+    YCbCr420 = 2,
+};
+
 struct CompressionParams {
     int rangeSize = 4;        // Range block side length (e.g., 4 or 8)
     int domainStep = 4;       // Sliding step in pixels when sampling domain blocks
     float maxScale = 0.99f;   // Contrast scale clamp for contractive mapping
     int threads = 0;          // 0 = auto-detect hardware concurrency
+    ColorSpace colorSpace = ColorSpace::Rgb; // Used for 3-channel inputs; ignored for 1-channel
 };
 
 struct BlockTransform {
@@ -82,29 +89,38 @@ struct BlockTransform {
     float offset = 0.0f;       // Brightness offset (o)
 };
 
-// Compressed representation for 1 (grayscale) or 3 (RGB) planar channels.
+// Compressed representation for 1 (grayscale) or 3 (RGB / YCbCr 4:2:0) planar channels.
 struct CompressedImage {
-    int width = 0;            // Cropped to a multiple of rangeSize
+    int width = 0;            // Cropped to a multiple of rangeSize (or 2*rangeSize for YCbCr420)
     int height = 0;
     int rangeSize = 4;
     int domainSize = 8;
     int domainStep = 4;
+    ColorSpace colorSpace = ColorSpace::Grayscale;
     std::vector<std::vector<BlockTransform>> channels;
 
     [[nodiscard]] int channelCount() const noexcept {
         return static_cast<int>(channels.size());
     }
 
-    [[nodiscard]] int gridWidth() const noexcept {
-        return rangeSize > 0 ? width / rangeSize : 0;
+    [[nodiscard]] int planeWidth(int ch) const noexcept {
+        return (colorSpace == ColorSpace::YCbCr420 && ch > 0) ? (width / 2) : width;
     }
 
-    [[nodiscard]] int gridHeight() const noexcept {
-        return rangeSize > 0 ? height / rangeSize : 0;
+    [[nodiscard]] int planeHeight(int ch) const noexcept {
+        return (colorSpace == ColorSpace::YCbCr420 && ch > 0) ? (height / 2) : height;
     }
 
-    [[nodiscard]] std::size_t expectedBlocksPerChannel() const noexcept {
-        return static_cast<std::size_t>(gridWidth()) * static_cast<std::size_t>(gridHeight());
+    [[nodiscard]] int gridWidth(int ch = 0) const noexcept {
+        return rangeSize > 0 ? planeWidth(ch) / rangeSize : 0;
+    }
+
+    [[nodiscard]] int gridHeight(int ch = 0) const noexcept {
+        return rangeSize > 0 ? planeHeight(ch) / rangeSize : 0;
+    }
+
+    [[nodiscard]] std::size_t expectedBlocksForChannel(int ch) const noexcept {
+        return static_cast<std::size_t>(gridWidth(ch)) * static_cast<std::size_t>(gridHeight(ch));
     }
 
     [[nodiscard]] std::size_t totalBlocks() const noexcept {
@@ -115,10 +131,20 @@ struct CompressedImage {
         return total;
     }
 
+    [[nodiscard]] bool hasValidColorSpace() const noexcept {
+        const int count = channelCount();
+        if (colorSpace == ColorSpace::Grayscale) {
+            return count == 1;
+        }
+        if (colorSpace == ColorSpace::Rgb || colorSpace == ColorSpace::YCbCr420) {
+            return count == 3;
+        }
+        return false;
+    }
+
     // Lightweight O(channels) check of metadata and block counts.
     [[nodiscard]] bool hasValidHeader() const noexcept {
-        const int count = channelCount();
-        if (count != 1 && count != 3) {
+        if (!hasValidColorSpace()) {
             return false;
         }
         if (rangeSize < 2 || rangeSize > std::numeric_limits<int>::max() / 2 || domainStep <= 0) {
@@ -127,18 +153,25 @@ struct CompressedImage {
         if (domainSize != rangeSize * 2) {
             return false;
         }
-        if (width < domainSize || height < domainSize) {
-            return false;
+        if (colorSpace == ColorSpace::YCbCr420) {
+            if (rangeSize > std::numeric_limits<int>::max() / 4) {
+                return false;
+            }
+            const int minLuma = domainSize * 2;
+            const int alignLuma = rangeSize * 2;
+            if (width < minLuma || height < minLuma
+                || (width % alignLuma) != 0 || (height % alignLuma) != 0) {
+                return false;
+            }
+        } else {
+            if (width < domainSize || height < domainSize
+                || (width % rangeSize) != 0 || (height % rangeSize) != 0) {
+                return false;
+            }
         }
-        if ((width % rangeSize) != 0 || (height % rangeSize) != 0) {
-            return false;
-        }
-        const std::size_t expected = expectedBlocksPerChannel();
-        if (expected == 0) {
-            return false;
-        }
-        for (const auto& ch : channels) {
-            if (ch.size() != expected) {
+        for (int c = 0; c < channelCount(); ++c) {
+            const std::size_t expected = expectedBlocksForChannel(c);
+            if (expected == 0 || channels[c].size() != expected) {
                 return false;
             }
         }
@@ -150,10 +183,10 @@ struct CompressedImage {
         if (!hasValidHeader()) {
             return false;
         }
-        const int maxDomainX = width - domainSize;
-        const int maxDomainY = height - domainSize;
-        for (const auto& ch : channels) {
-            for (const auto& t : ch) {
+        for (int c = 0; c < channelCount(); ++c) {
+            const int maxDomainX = planeWidth(c) - domainSize;
+            const int maxDomainY = planeHeight(c) - domainSize;
+            for (const auto& t : channels[c]) {
                 if (static_cast<int>(t.domainX) > maxDomainX
                     || static_cast<int>(t.domainY) > maxDomainY
                     || t.symmetry >= 8

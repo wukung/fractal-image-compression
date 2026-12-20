@@ -46,8 +46,8 @@ private:
     void buildUi();
     bool promptHeaderlessRawDialog(const QString& path, QImage& out, QString* errorOut);
     void updateSourceFromLoadedImage();
-    void setColorModeCombo(fic::qt::ColorMode mode);
-    [[nodiscard]] fic::qt::ColorMode currentColorMode() const;
+    void setColorModeCombo(fic::ColorSpace mode);
+    [[nodiscard]] fic::ColorSpace currentColorSpace() const;
     [[nodiscard]] bool isBusy() const noexcept;
     void updatePreviewLabels();
     void setBusy(bool busy);

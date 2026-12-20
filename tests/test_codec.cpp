@@ -241,6 +241,122 @@ void testInvalidShapesAndV2ChannelLimit(const TempDir& tempDir) {
     }
 }
 
+void testYCbCr420RoundTripAndValidation(const TempDir& tempDir) {
+    const std::string path = tempDir.filePath("test_v3_ycbcr420.fic");
+    const fic::Image src = makeSampleImage(32, 32, 3);
+    fic::CompressionParams params;
+    params.rangeSize = 4;
+    params.domainStep = 4;
+    params.colorSpace = fic::ColorSpace::YCbCr420;
+
+    const fic::CompressedImage enc = fic::encode(src, params);
+    check(enc.hasValidShape(), "YCbCr420 encoded image has valid shape");
+    check(enc.colorSpace == fic::ColorSpace::YCbCr420, "YCbCr420 colorSpace preserved");
+    check(enc.channelCount() == 3, "YCbCr420 has 3 channels");
+    // 32x32 with r=4: Y=64 blocks, Cb=16 blocks, Cr=16 blocks => 96 total (vs 192 for RGB)
+    check(enc.channels[0].size() == 64, "Y plane block count matches");
+    check(enc.channels[1].size() == 16, "Cb plane block count is 1/4 of Y");
+    check(enc.channels[2].size() == 16, "Cr plane block count is 1/4 of Y");
+    check(enc.totalBlocks() == 96, "YCbCr420 total blocks is 1.5x single-channel");
+
+    std::string err;
+    check(fic::saveCompressed(enc, path, &err), "saveCompressed v3 YCbCr420 succeeded");
+    check(readVersionByte(path) == 3u, "saved YCbCr420 .fic version is 3");
+
+    fic::CompressedImage loaded;
+    check(fic::loadCompressed(path, loaded, &err), "loadCompressed v3 YCbCr420 succeeded");
+    check(loaded.colorSpace == fic::ColorSpace::YCbCr420, "loaded colorSpace is YCbCr420");
+    check(loaded.totalBlocks() == enc.totalBlocks(), "loaded YCbCr420 block count matches");
+
+    const fic::Image decA = fic::decode(enc, 6);
+    const fic::Image decB = fic::decode(loaded, 6);
+    check(decA.channelCount() == 3 && decA.width() == 32 && decA.height() == 32, "decoded YCbCr420 dimensions match");
+    const double psnrA = fic::computePsnr(src, decA);
+    const double psnrB = fic::computePsnr(src, decB);
+    check(std::fabs(psnrA - psnrB) < 1e-6, "YCbCr420 round-trip decode PSNR matches");
+
+    // Image smaller than 2 * domainSize (16) must be rejected for YCbCr420.
+    check(fic::encode(makeSampleImage(12, 12, 3), params).empty(), "YCbCr420 rejects image smaller than 2*domainSize");
+
+    // Non-multiple of 2 * rangeSize (8) crops cleanly (26x26 -> 24x24).
+    const fic::CompressedImage cropped = fic::encode(makeSampleImage(26, 26, 3), params);
+    check(cropped.hasValidShape() && cropped.width == 24 && cropped.height == 24, "YCbCr420 crops to 2*rangeSize multiple");
+
+    // Regression: uncropped RGB/Grayscale (26x26, r=4, step=1) must not pick domainX/Y outside 24x24.
+    {
+        fic::CompressionParams cropParams;
+        cropParams.rangeSize = 4;
+        cropParams.domainStep = 1;
+        cropParams.colorSpace = fic::ColorSpace::Rgb;
+        const fic::CompressedImage rgbCropped = fic::encode(makeSampleImage(26, 26, 3), cropParams);
+        check(rgbCropped.hasValidShape() && rgbCropped.width == 24 && rgbCropped.height == 24, "RGB cropped 26x26 stays in bounds");
+        check(!fic::decode(rgbCropped, 4).empty(), "RGB cropped 26x26 decodes cleanly");
+
+        const fic::CompressedImage grayCropped = fic::encode(makeSampleImage(26, 26, 1), cropParams);
+        check(grayCropped.hasValidShape() && grayCropped.width == 24 && grayCropped.height == 24, "Gray cropped 26x26 stays in bounds");
+        check(!fic::decode(grayCropped, 4).empty(), "Gray cropped 26x26 decodes cleanly");
+    }
+
+    // Non-square YCbCr420 round-trip (40x24).
+    {
+        const fic::Image rect = makeSampleImage(40, 24, 3);
+        const fic::CompressedImage rectEnc = fic::encode(rect, params);
+        check(rectEnc.hasValidShape() && rectEnc.width == 40 && rectEnc.height == 24, "YCbCr420 non-square 40x24 valid");
+        check(rectEnc.channels[0].size() == 60 && rectEnc.channels[1].size() == 15 && rectEnc.channels[2].size() == 15,
+              "YCbCr420 non-square plane block counts match");
+        const fic::Image rectDec = fic::decode(rectEnc, 4);
+        check(rectDec.width() == 40 && rectDec.height() == 24, "YCbCr420 non-square decode dimensions match");
+    }
+
+    // ProgressCallback total matches 96 blocks (64 + 16 + 16) for 32x32 YCbCr420.
+    {
+        int seenTotal = 0;
+        int seenMaxDone = 0;
+        const fic::CompressedImage pEnc = fic::encode(
+            src, params, [&](int done, int total) {
+                if (total > seenTotal) seenTotal = total;
+                if (done > seenMaxDone) seenMaxDone = done;
+            });
+        check(pEnc.hasValidShape(), "YCbCr420 encode with progress succeeded");
+        check(seenTotal == 96 && seenMaxDone == 96, "YCbCr420 progress total/done reach 96");
+    }
+
+    // Out-of-bounds domainX on chroma plane (16x16 chroma -> maxDomainX = 8, not 24 like Y).
+    fic::CompressedImage badChroma = enc;
+    badChroma.channels[1][0].domainX = 9;
+    check(!badChroma.hasValidShape(), "hasValidShape rejects out-of-bounds chroma domainX");
+
+    // v3 file with YCbCr420 width divisible by rangeSize (4) but not 2*rangeSize (8).
+    const std::string badAlignPath = tempDir.filePath("test_bad_v3_align.fic");
+    {
+        std::ofstream out(badAlignPath, std::ios::binary);
+        const char magic[4] = {'F', 'I', 'C', '1'};
+        const std::uint32_t header[] = {3u, 28u, 28u, 4u, 8u, 4u};
+        const std::uint8_t cs = static_cast<std::uint8_t>(fic::ColorSpace::YCbCr420);
+        const std::uint32_t chCount = 3u;
+        out.write(magic, 4);
+        out.write(reinterpret_cast<const char*>(header), sizeof(header));
+        out.write(reinterpret_cast<const char*>(&cs), sizeof(cs));
+        out.write(reinterpret_cast<const char*>(&chCount), sizeof(chCount));
+    }
+    check(!fic::loadCompressed(badAlignPath, loaded, &err), "loadCompressed rejects misaligned v3 YCbCr420");
+
+    // v3 file with invalid colorSpace byte (99) must be rejected.
+    const std::string badCsPath = tempDir.filePath("test_bad_v3_cs.fic");
+    {
+        std::ofstream out(badCsPath, std::ios::binary);
+        const char magic[4] = {'F', 'I', 'C', '1'};
+        const std::uint32_t header[] = {3u, 32u, 32u, 4u, 8u, 4u};
+        const std::uint8_t badCs = 99;
+        const std::uint32_t chCount = 3u;
+        out.write(magic, 4);
+        out.write(reinterpret_cast<const char*>(header), sizeof(header));
+        out.write(reinterpret_cast<const char*>(&badCs), sizeof(badCs));
+        out.write(reinterpret_cast<const char*>(&chCount), sizeof(chCount));
+    }
+    check(!fic::loadCompressed(badCsPath, loaded, &err), "loadCompressed rejects invalid v3 colorSpace");
+}
+
 } // namespace
 
 int main() {
@@ -248,6 +364,7 @@ int main() {
     testRoundTrip(tempDir, 1, 1u, "test_v1_gray.fic");
     testRoundTrip(tempDir, 3, 2u, "test_v2_rgb.fic");
     testInvalidShapesAndV2ChannelLimit(tempDir);
+    testYCbCr420RoundTripAndValidation(tempDir);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed.\n";

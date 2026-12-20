@@ -15,6 +15,7 @@ namespace {
 constexpr char kMagic[4] = {'F', 'I', 'C', '1'};
 constexpr std::uint32_t kFormatVersionV1 = 1;
 constexpr std::uint32_t kFormatVersionV2 = 2;
+constexpr std::uint32_t kFormatVersionV3 = 3;
 constexpr std::size_t kTransformSerializedBytes =
     sizeof(std::uint16_t) * 2 + sizeof(std::uint8_t) + sizeof(float) * 2;
 constexpr float kVarianceEpsilon = 1e-6f;
@@ -355,6 +356,98 @@ bool writeTransforms(std::ostream& out, const std::vector<BlockTransform>& trans
     return true;
 }
 
+// Converts full-resolution planar RGB [0, 255] into BT.601 Y (w x h) and
+// 4:2:0 subsampled Cb, Cr (w/2 x h/2) planes.
+void rgbToYCbCr420(const Image& rgb, int w, int h, GrayImage& outY, GrayImage& outCb, GrayImage& outCr) {
+    const int cw = w / 2;
+    const int ch = h / 2;
+
+    outY.width = w;
+    outY.height = h;
+    outY.pixels.resize(static_cast<std::size_t>(w) * h);
+
+    outCb.width = cw;
+    outCb.height = ch;
+    outCb.pixels.resize(static_cast<std::size_t>(cw) * ch);
+
+    outCr.width = cw;
+    outCr.height = ch;
+    outCr.pixels.resize(static_cast<std::size_t>(cw) * ch);
+
+    const GrayImage& rPlane = rgb.channels[0];
+    const GrayImage& gPlane = rgb.channels[1];
+    const GrayImage& bPlane = rgb.channels[2];
+
+    for (int cy = 0; cy < ch; ++cy) {
+        const int y0 = cy * 2;
+        const int y1 = y0 + 1;
+        for (int cx = 0; cx < cw; ++cx) {
+            const int x0 = cx * 2;
+            const int x1 = x0 + 1;
+
+            float cbSum = 0.0f;
+            float crSum = 0.0f;
+            const int xs[2] = {x0, x1};
+            const int ys[2] = {y0, y1};
+            for (int sy : ys) {
+                for (int sx : xs) {
+                    const float r = rPlane.at(sx, sy);
+                    const float g = gPlane.at(sx, sy);
+                    const float b = bPlane.at(sx, sy);
+                    outY.at(sx, sy) = std::clamp(0.299f * r + 0.587f * g + 0.114f * b, 0.0f, 255.0f);
+                    cbSum += -0.168736f * r - 0.331264f * g + 0.5f * b + 128.0f;
+                    crSum += 0.5f * r - 0.418688f * g - 0.081312f * b + 128.0f;
+                }
+            }
+            outCb.at(cx, cy) = std::clamp(0.25f * cbSum, 0.0f, 255.0f);
+            outCr.at(cx, cy) = std::clamp(0.25f * crSum, 0.0f, 255.0f);
+        }
+    }
+}
+
+// Bilinearly samples a half-resolution chroma plane at full-resolution (x, y).
+float sampleChromaBilinear(const GrayImage& chroma, int x, int y) noexcept {
+    const float fx = std::clamp(0.5f * (static_cast<float>(x) + 0.5f) - 0.5f, 0.0f, static_cast<float>(chroma.width - 1));
+    const float fy = std::clamp(0.5f * (static_cast<float>(y) + 0.5f) - 0.5f, 0.0f, static_cast<float>(chroma.height - 1));
+
+    const int x0 = static_cast<int>(fx);
+    const int y0 = static_cast<int>(fy);
+    const int x1 = std::min(x0 + 1, chroma.width - 1);
+    const int y1 = std::min(y0 + 1, chroma.height - 1);
+    const float tx = fx - static_cast<float>(x0);
+    const float ty = fy - static_cast<float>(y0);
+
+    const float top = chroma.at(x0, y0) * (1.0f - tx) + chroma.at(x1, y0) * tx;
+    const float bot = chroma.at(x0, y1) * (1.0f - tx) + chroma.at(x1, y1) * tx;
+    return top * (1.0f - ty) + bot * ty;
+}
+
+Image yCbCr420ToRgb(const GrayImage& yPlane, const GrayImage& cbPlane, const GrayImage& crPlane) {
+    const int w = yPlane.width;
+    const int h = yPlane.height;
+
+    Image rgb;
+    rgb.channels.resize(3);
+    for (int c = 0; c < 3; ++c) {
+        rgb.channels[c].width = w;
+        rgb.channels[c].height = h;
+        rgb.channels[c].pixels.resize(static_cast<std::size_t>(w) * h);
+    }
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const float Y = yPlane.at(x, y);
+            const float cb = sampleChromaBilinear(cbPlane, x, y) - 128.0f;
+            const float cr = sampleChromaBilinear(crPlane, x, y) - 128.0f;
+
+            rgb.channels[0].at(x, y) = std::clamp(Y + 1.402f * cr, 0.0f, 255.0f);
+            rgb.channels[1].at(x, y) = std::clamp(Y - 0.344136f * cb - 0.714136f * cr, 0.0f, 255.0f);
+            rgb.channels[2].at(x, y) = std::clamp(Y + 1.772f * cb, 0.0f, 255.0f);
+        }
+    }
+    return rgb;
+}
+
 bool readTransforms(
     std::istream& in,
     std::size_t expectedCount,
@@ -429,47 +522,97 @@ CompressedImage encode(
     const int step = std::max(1, params.domainStep);
     const float maxScale = std::clamp(params.maxScale, 0.0f, 1.5f);
 
-    if (input.width() < d || input.height() < d) {
+    const int numChannels = input.channelCount();
+    const bool useYCbCr420 = (numChannels == 3 && params.colorSpace == ColorSpace::YCbCr420);
+    const ColorSpace targetSpace = (numChannels == 1)
+        ? ColorSpace::Grayscale
+        : (useYCbCr420 ? ColorSpace::YCbCr420 : ColorSpace::Rgb);
+
+    if (useYCbCr420 && r > std::numeric_limits<int>::max() / 4) {
         return {};
     }
 
-    const int gridW = input.width() / r;
-    const int gridH = input.height() / r;
-    const int numChannels = input.channelCount();
-    const std::size_t blocksPerChannel =
-        static_cast<std::size_t>(gridW) * static_cast<std::size_t>(gridH);
-    if (blocksPerChannel == 0
-        || blocksPerChannel > static_cast<std::size_t>(std::numeric_limits<int>::max()) / static_cast<std::size_t>(numChannels)) {
+    const int alignLuma = useYCbCr420 ? (r * 2) : r;
+    const int minLuma = useYCbCr420 ? (d * 2) : d;
+    if (input.width() < minLuma || input.height() < minLuma) {
         return {};
     }
-    const int totalBlocksAll = static_cast<int>(blocksPerChannel) * numChannels;
+
+    const int outW = (input.width() / alignLuma) * alignLuma;
+    const int outH = (input.height() / alignLuma) * alignLuma;
 
     CompressedImage result;
-    result.width = gridW * r;
-    result.height = gridH * r;
+    result.width = outW;
+    result.height = outH;
     result.rangeSize = r;
     result.domainSize = d;
     result.domainStep = step;
-    result.channels.reserve(numChannels);
+    result.colorSpace = targetSpace;
 
+    std::vector<GrayImage> ownedPlanes;
+    std::vector<const GrayImage*> planes;
+    planes.reserve(numChannels);
+    if (useYCbCr420) {
+        ownedPlanes.resize(3);
+        rgbToYCbCr420(input, outW, outH, ownedPlanes[0], ownedPlanes[1], ownedPlanes[2]);
+        for (const auto& p : ownedPlanes) {
+            planes.push_back(&p);
+        }
+    } else if (input.width() != outW || input.height() != outH) {
+        // Crop each plane to outW x outH so DomainPool never selects out-of-bounds coordinates.
+        ownedPlanes.resize(numChannels);
+        for (int ch = 0; ch < numChannels; ++ch) {
+            GrayImage& dst = ownedPlanes[ch];
+            const GrayImage& src = input.channels[ch];
+            dst.width = outW;
+            dst.height = outH;
+            dst.pixels.resize(static_cast<std::size_t>(outW) * outH);
+            for (int y = 0; y < outH; ++y) {
+                std::copy_n(
+                    src.pixels.data() + static_cast<std::size_t>(y) * src.width,
+                    outW,
+                    dst.pixels.data() + static_cast<std::size_t>(y) * outW);
+            }
+            planes.push_back(&dst);
+        }
+    } else {
+        for (int ch = 0; ch < numChannels; ++ch) {
+            planes.push_back(&input.channels[ch]);
+        }
+    }
+
+    std::size_t totalBlocksSize = 0;
+    for (int ch = 0; ch < numChannels; ++ch) {
+        const std::size_t chBlocks = result.expectedBlocksForChannel(ch);
+        if (chBlocks == 0
+            || totalBlocksSize > static_cast<std::size_t>(std::numeric_limits<int>::max()) - chBlocks) {
+            return {};
+        }
+        totalBlocksSize += chBlocks;
+    }
+    const int totalBlocksAll = static_cast<int>(totalBlocksSize);
+
+    result.channels.reserve(numChannels);
+    int completedOffset = 0;
     for (int ch = 0; ch < numChannels; ++ch) {
         if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
             return {};
         }
 
-        const int completedOffset = ch * blocksPerChannel;
+        const int chOffset = completedOffset;
         ProgressCallback channelProgress;
         if (onProgress) {
-            channelProgress = [onProgress, completedOffset, totalBlocksAll](int done, int /*total*/) {
-                onProgress(completedOffset + done, totalBlocksAll);
+            channelProgress = [onProgress, chOffset, totalBlocksAll](int done, int /*total*/) {
+                onProgress(chOffset + done, totalBlocksAll);
             };
         }
 
         auto transforms = encodePlane(
-            input.channels[ch], params, r, step, maxScale, channelProgress, cancelFlag);
+            *planes[ch], params, r, step, maxScale, channelProgress, cancelFlag);
         if (transforms.empty()) {
             return {};
         }
+        completedOffset += static_cast<int>(transforms.size());
         result.channels.push_back(std::move(transforms));
     }
 
@@ -482,15 +625,27 @@ Image decode(const CompressedImage& compressed, int iterations) {
     }
 
     const int iters = std::max(1, iterations);
-    const int gridW = compressed.gridWidth();
-    const int gridH = compressed.gridHeight();
+    const int numChannels = compressed.channelCount();
+
+    std::vector<GrayImage> planes;
+    planes.reserve(numChannels);
+    for (int c = 0; c < numChannels; ++c) {
+        planes.push_back(decodePlane(
+            compressed.channels[c],
+            compressed.planeWidth(c),
+            compressed.planeHeight(c),
+            compressed.rangeSize,
+            compressed.gridWidth(c),
+            compressed.gridHeight(c),
+            iters));
+    }
+
+    if (compressed.colorSpace == ColorSpace::YCbCr420) {
+        return yCbCr420ToRgb(planes[0], planes[1], planes[2]);
+    }
 
     Image result;
-    result.channels.reserve(compressed.channels.size());
-    for (const auto& transforms : compressed.channels) {
-        result.channels.push_back(decodePlane(
-            transforms, compressed.width, compressed.height, compressed.rangeSize, gridW, gridH, iters));
-    }
+    result.channels = std::move(planes);
     return result;
 }
 
@@ -539,7 +694,10 @@ bool saveCompressed(const CompressedImage& data, const std::string& path, std::s
     const auto domainSize = static_cast<std::uint32_t>(data.domainSize);
     const auto domainStep = static_cast<std::uint32_t>(data.domainStep);
     const bool isSingleChannel = (data.channelCount() == 1);
-    const std::uint32_t version = isSingleChannel ? kFormatVersionV1 : kFormatVersionV2;
+    const bool isRgb = (data.channelCount() == 3 && data.colorSpace == ColorSpace::Rgb);
+    const std::uint32_t version = isSingleChannel
+        ? kFormatVersionV1
+        : (isRgb ? kFormatVersionV2 : kFormatVersionV3);
 
     out.write(kMagic, sizeof(kMagic));
     bool ok = writePod(out, version)
@@ -552,9 +710,17 @@ bool saveCompressed(const CompressedImage& data, const std::string& path, std::s
     if (ok && isSingleChannel) {
         const auto count = static_cast<std::uint32_t>(data.channels[0].size());
         ok = writePod(out, count) && writeTransforms(out, data.channels[0]);
-    } else if (ok) {
+    } else if (ok && isRgb) {
         const auto channelCount = static_cast<std::uint32_t>(data.channelCount());
         ok = writePod(out, channelCount);
+        for (const auto& transforms : data.channels) {
+            const auto count = static_cast<std::uint32_t>(transforms.size());
+            ok = ok && writePod(out, count) && writeTransforms(out, transforms);
+        }
+    } else if (ok) {
+        const auto csByte = static_cast<std::uint8_t>(data.colorSpace);
+        const auto channelCount = static_cast<std::uint32_t>(data.channelCount());
+        ok = writePod(out, csByte) && writePod(out, channelCount);
         for (const auto& transforms : data.channels) {
             const auto count = static_cast<std::uint32_t>(transforms.size());
             ok = ok && writePod(out, count) && writeTransforms(out, transforms);
@@ -622,23 +788,51 @@ bool loadCompressed(const std::string& path, CompressedImage& out, std::string* 
     loaded.domainSize = static_cast<int>(domainSize);
     loaded.domainStep = static_cast<int>(domainStep);
 
-    const std::size_t expectedCount = loaded.expectedBlocksPerChannel();
-    const int maxDomainX = loaded.width - loaded.domainSize;
-    const int maxDomainY = loaded.height - loaded.domainSize;
-
     bool ok = false;
     if (version == kFormatVersionV1) {
+        loaded.colorSpace = ColorSpace::Grayscale;
+        const std::size_t expectedCount = loaded.expectedBlocksForChannel(0);
+        const int maxDomainX = loaded.planeWidth(0) - loaded.domainSize;
+        const int maxDomainY = loaded.planeHeight(0) - loaded.domainSize;
         std::vector<BlockTransform> transforms;
         ok = readTransforms(in, expectedCount, maxDomainX, maxDomainY, transforms);
         if (ok) {
             loaded.channels.push_back(std::move(transforms));
         }
-    } else if (version == kFormatVersionV2) {
+    } else if (version == kFormatVersionV2 || version == kFormatVersionV3) {
         std::uint32_t channelCount = 0;
-        ok = readPod(in, channelCount) && (channelCount == 1 || channelCount == 3);
+        if (version == kFormatVersionV2) {
+            ok = readPod(in, channelCount) && (channelCount == 1 || channelCount == 3);
+            loaded.colorSpace = (channelCount == 1) ? ColorSpace::Grayscale : ColorSpace::Rgb;
+        } else {
+            std::uint8_t csByte = 0;
+            ok = readPod(in, csByte) && csByte <= static_cast<std::uint8_t>(ColorSpace::YCbCr420);
+            if (ok) {
+                loaded.colorSpace = static_cast<ColorSpace>(csByte);
+                ok = readPod(in, channelCount)
+                    && ((loaded.colorSpace == ColorSpace::Grayscale && channelCount == 1)
+                        || ((loaded.colorSpace == ColorSpace::Rgb || loaded.colorSpace == ColorSpace::YCbCr420)
+                            && channelCount == 3));
+            }
+        }
+
+        if (ok && loaded.colorSpace == ColorSpace::YCbCr420) {
+            if (loaded.rangeSize > std::numeric_limits<int>::max() / 4
+                || loaded.width < loaded.domainSize * 2
+                || loaded.height < loaded.domainSize * 2
+                || (loaded.width % (loaded.rangeSize * 2)) != 0
+                || (loaded.height % (loaded.rangeSize * 2)) != 0) {
+                if (errorOut) *errorOut = "Invalid YCbCr 4:2:0 .fic header geometry.";
+                return false;
+            }
+        }
+
         if (ok) {
             loaded.channels.reserve(channelCount);
             for (std::uint32_t c = 0; c < channelCount; ++c) {
+                const std::size_t expectedCount = loaded.expectedBlocksForChannel(static_cast<int>(c));
+                const int maxDomainX = loaded.planeWidth(static_cast<int>(c)) - loaded.domainSize;
+                const int maxDomainY = loaded.planeHeight(static_cast<int>(c)) - loaded.domainSize;
                 std::vector<BlockTransform> transforms;
                 ok = readTransforms(in, expectedCount, maxDomainX, maxDomainY, transforms);
                 if (!ok) {
