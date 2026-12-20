@@ -1,5 +1,6 @@
 #include "app/MainWindow.h"
 #include "core/Codec.h"
+#include "core/ComputeBackend.h"
 #include "qt/ImageIO.h"
 
 #include <QComboBox>
@@ -21,6 +22,7 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
+#include <QStandardItemModel>
 #include <QStatusBar>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -59,6 +61,32 @@ void MainWindow::buildUi() {
     m_colorModeCombo->addItem("YCbCr 4:2:0", static_cast<int>(fic::ColorSpace::YCbCr420));
     m_colorModeCombo->addItem("Grayscale", static_cast<int>(fic::ColorSpace::Grayscale));
     m_colorModeCombo->setEnabled(false);
+
+    const fic::HardwareInfo& hw = fic::detectHardware();
+    m_backendCombo = new QComboBox(controlsBox);
+    m_backendCombo->addItem(
+        QString("Auto (%1)").arg(QString::fromUtf8(fic::backendShortKey(hw.preferredBackend))),
+        static_cast<int>(fic::ComputeBackend::Auto));
+    const fic::ComputeBackend allBackends[] = {
+        fic::ComputeBackend::AppleAccelerate,
+        fic::ComputeBackend::NvidiaCuda,
+        fic::ComputeBackend::IntelOneMkl,
+        fic::ComputeBackend::Cpu,
+    };
+    auto* backendModel = qobject_cast<QStandardItemModel*>(m_backendCombo->model());
+    for (fic::ComputeBackend b : allBackends) {
+        const bool avail = fic::isBackendAvailable(b);
+        const QString label = QString::fromUtf8(fic::backendName(b))
+            + (avail ? QString() : QString(" (Unavailable)"));
+        const int idx = m_backendCombo->count();
+        m_backendCombo->addItem(label, static_cast<int>(b));
+        if (!avail && backendModel) {
+            if (auto* item = backendModel->item(idx)) {
+                item->setEnabled(false);
+            }
+        }
+    }
+    m_backendCombo->setToolTip(QString("Detected: %1").arg(QString::fromStdString(hw.summary)));
 
     m_rangeSizeCombo = new QComboBox(controlsBox);
     m_rangeSizeCombo->addItem("4 x 4", 4);
@@ -100,6 +128,8 @@ void MainWindow::buildUi() {
     controlsLayout->addSpacing(12);
     controlsLayout->addWidget(new QLabel("Mode:", controlsBox));
     controlsLayout->addWidget(m_colorModeCombo);
+    controlsLayout->addWidget(new QLabel("Backend:", controlsBox));
+    controlsLayout->addWidget(m_backendCombo);
     controlsLayout->addWidget(new QLabel("Range:", controlsBox));
     controlsLayout->addWidget(m_rangeSizeCombo);
     controlsLayout->addWidget(new QLabel("Domain Step:", controlsBox));
@@ -342,6 +372,8 @@ void MainWindow::onEncodeClicked() {
     params.rangeSize = m_rangeSizeCombo->currentData().toInt();
     params.domainStep = m_domainStepSpin->value();
     params.colorSpace = currentColorSpace();
+    params.backend = currentBackend();
+    m_lastBackend = fic::ComputeBackend::Cpu;
     const int decodeIters = m_iterationsSpin->value();
 
     const fic::Image inputCopy = m_sourceImage;
@@ -396,6 +428,7 @@ void MainWindow::onEncodeClicked() {
                 return;
             }
             m_compressed = std::move(compressed);
+            m_lastBackend = m_compressed.backendUsed;
             setBusy(false);
             m_progressBar->setValue(100);
             startDecodeAnimation(decodeIters, encodeMs);
@@ -561,7 +594,9 @@ void MainWindow::updateDecodeMetrics(double psnr, qint64 decodeMs, bool finalSte
                         .arg(bppText)
                         .arg(ratioText);
     if (m_lastEncodeMs >= 0) {
-        parts += QString(" | Encode: %1 ms").arg(m_lastEncodeMs);
+        parts += QString(" | Encode: %1 ms (%2)")
+                     .arg(m_lastEncodeMs)
+                     .arg(QString::fromUtf8(fic::backendName(m_lastBackend)));
     }
     parts += QString(" | Decode: %1 ms").arg(decodeMs);
     if (psnr >= 0.0) {
@@ -674,6 +709,13 @@ fic::ColorSpace MainWindow::currentColorSpace() const {
     return static_cast<fic::ColorSpace>(m_colorModeCombo->currentData().toInt());
 }
 
+fic::ComputeBackend MainWindow::currentBackend() const {
+    if (!m_backendCombo) {
+        return fic::ComputeBackend::Auto;
+    }
+    return static_cast<fic::ComputeBackend>(m_backendCombo->currentData().toInt());
+}
+
 bool MainWindow::isBusy() const noexcept {
     return m_busy;
 }
@@ -711,6 +753,7 @@ void MainWindow::setBusy(bool busy) {
     m_openBtn->setEnabled(!busy);
     m_openFicBtn->setEnabled(!busy);
     m_colorModeCombo->setEnabled(!busy && hasImageSource);
+    m_backendCombo->setEnabled(!busy);
     m_rangeSizeCombo->setEnabled(!busy);
     m_domainStepSpin->setEnabled(!busy);
     m_encodeBtn->setEnabled(!busy && hasImageSource);

@@ -73,12 +73,21 @@ enum class ColorSpace : std::uint8_t {
     YCbCr420 = 2,
 };
 
+enum class ComputeBackend : std::uint8_t {
+    Auto = 0,
+    Cpu = 1,
+    AppleAccelerate = 2,
+    NvidiaCuda = 3,
+    IntelOneMkl = 4,
+};
+
 struct CompressionParams {
     int rangeSize = 4;        // Range block side length (e.g., 4 or 8)
     int domainStep = 4;       // Sliding step in pixels when sampling domain blocks
     float maxScale = 0.99f;   // Contrast scale clamp for contractive mapping
     int threads = 0;          // 0 = auto-detect hardware concurrency
     ColorSpace colorSpace = ColorSpace::Rgb; // Used for 3-channel inputs; ignored for 1-channel
+    ComputeBackend backend = ComputeBackend::Auto; // Auto selects best detected platform backend
 };
 
 struct BlockTransform {
@@ -97,6 +106,7 @@ struct CompressedImage {
     int domainSize = 8;
     int domainStep = 4;
     ColorSpace colorSpace = ColorSpace::Grayscale;
+    ComputeBackend backendUsed = ComputeBackend::Cpu; // Backend that actually completed encoding
     std::vector<std::vector<BlockTransform>> channels;
 
     [[nodiscard]] int channelCount() const noexcept {

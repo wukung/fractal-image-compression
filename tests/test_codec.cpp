@@ -1,5 +1,8 @@
 #include "core/Codec.h"
+#include "core/ComputeBackend.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +13,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -532,6 +536,170 @@ void testLegacyV1V2V3AndScaleFallback(const TempDir& tempDir) {
     }
 }
 
+void testComputeBackend() {
+    const fic::HardwareInfo& hw = fic::detectHardware();
+    check(!hw.vendorName.empty(), "detectHardware returns non-empty vendor name");
+    check(!hw.deviceName.empty(), "detectHardware returns non-empty device name");
+    check(!hw.summary.empty(), "detectHardware returns non-empty summary");
+    check(hw.cpuThreads >= 1, "detectHardware reports >= 1 CPU thread");
+    check(fic::isBackendAvailable(fic::ComputeBackend::Cpu), "CPU backend is always available");
+    check(fic::isBackendAvailable(hw.preferredBackend), "preferred backend is available");
+    check(fic::resolveBackend(fic::ComputeBackend::Auto) == hw.preferredBackend, "resolveBackend(Auto) returns preferred backend");
+    check(fic::resolveBackend(fic::ComputeBackend::Cpu) == fic::ComputeBackend::Cpu, "resolveBackend(Cpu) returns Cpu");
+
+    // Unavailable backends must fall back to Cpu.
+    const fic::ComputeBackend allBackends[] = {
+        fic::ComputeBackend::AppleAccelerate,
+        fic::ComputeBackend::NvidiaCuda,
+        fic::ComputeBackend::IntelOneMkl,
+    };
+    for (fic::ComputeBackend b : allBackends) {
+        if (!fic::isBackendAvailable(b)) {
+            check(fic::resolveBackend(b) == fic::ComputeBackend::Cpu, "unavailable backend falls back to Cpu");
+        }
+    }
+
+    // Key parsing round-trip
+    fic::ComputeBackend parsed = fic::ComputeBackend::Cpu;
+    check(fic::parseBackendKey("auto", parsed) && parsed == fic::ComputeBackend::Auto, "parseBackendKey auto");
+    check(fic::parseBackendKey("CPU", parsed) && parsed == fic::ComputeBackend::Cpu, "parseBackendKey CPU");
+    check(fic::parseBackendKey("apple", parsed) && parsed == fic::ComputeBackend::AppleAccelerate, "parseBackendKey apple");
+    check(fic::parseBackendKey("cuda", parsed) && parsed == fic::ComputeBackend::NvidiaCuda, "parseBackendKey cuda");
+    check(fic::parseBackendKey("mkl", parsed) && parsed == fic::ComputeBackend::IntelOneMkl, "parseBackendKey mkl");
+    check(!fic::parseBackendKey("unknown_backend", parsed), "parseBackendKey rejects invalid key");
+
+    // Verify matrix multiplication returns false for Cpu and invalid inputs.
+    {
+        const float dummy[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        float out[4] = {};
+        check(!fic::matMulNT(fic::ComputeBackend::Cpu, 2, 2, 2, dummy, dummy, out), "matMulNT returns false for Cpu");
+        check(!fic::matMulNT(fic::ComputeBackend::Auto, 0, 2, 2, dummy, dummy, out), "matMulNT rejects M=0");
+        check(!fic::matMulNT(fic::ComputeBackend::Auto, 2, -1, 2, dummy, dummy, out), "matMulNT rejects N<0");
+        check(!fic::matMulNT(fic::ComputeBackend::Auto, 2, 2, 0, dummy, dummy, out), "matMulNT rejects K=0");
+        check(!fic::matMulNT(fic::ComputeBackend::Auto, 2, 2, 2, nullptr, dummy, out), "matMulNT rejects null A");
+        check(!fic::matMulNT(fic::ComputeBackend::Auto, 2, 2, 2, dummy, nullptr, out), "matMulNT rejects null B");
+        check(!fic::matMulNT(fic::ComputeBackend::Auto, 2, 2, 2, dummy, dummy, nullptr), "matMulNT rejects null C");
+    }
+
+    // Verify matrix multiplication matches reference and encode() parity for each accelerated backend.
+    const fic::Image src = makeSampleImage(48, 48, 1); // 12x12 = 144 blocks (> 64, multi-tile)
+    fic::CompressionParams cpuParams;
+    cpuParams.rangeSize = 4;
+    cpuParams.domainStep = 4;
+    cpuParams.backend = fic::ComputeBackend::Cpu;
+    const fic::CompressedImage cpuEnc = fic::encode(src, cpuParams);
+    check(cpuEnc.hasValidShape(), "CPU encode valid");
+    const double cpuPsnr = fic::computePsnr(src, fic::decode(cpuEnc, 6));
+
+    // All-constant image (activeCount == 0 in every tile)
+    fic::Image flatImg = makeSampleImage(32, 32, 1);
+    std::fill(flatImg.channels[0].pixels.begin(), flatImg.channels[0].pixels.end(), 123.0f);
+
+    // Mixed constant + textured multi-tile image
+    fic::Image mixedImg = makeSampleImage(48, 48, 1);
+    for (int y = 0; y < 24; ++y) {
+        for (int x = 0; x < 48; ++x) {
+            mixedImg.channels[0].at(x, y) = 42.0f;
+        }
+    }
+
+    // Multi-channel YCbCr 4:2:0 image
+    const fic::Image colorSrc = makeSampleImage(48, 48, 3);
+    fic::CompressionParams ycbcrCpuParams = cpuParams;
+    ycbcrCpuParams.colorSpace = fic::ColorSpace::YCbCr420;
+    const fic::CompressedImage ycbcrCpuEnc = fic::encode(colorSrc, ycbcrCpuParams);
+    const double ycbcrCpuPsnr = fic::computePsnr(colorSrc, fic::decode(ycbcrCpuEnc, 6));
+
+    for (fic::ComputeBackend b : hw.availableBackends) {
+        if (b == fic::ComputeBackend::Cpu) {
+            continue;
+        }
+        // Small square output check: C = A * B^T
+        const float A[6] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}; // 2x3
+        const float B[6] = {7.0f, 8.0f, 9.0f, -1.0f, 0.5f, 2.0f}; // 2x3
+        float C[4] = {};
+        std::string err;
+        check(fic::matMulNT(b, 2, 2, 3, A, B, C, &err), "accelerated matMulNT succeeded");
+        check(std::fabs(C[0] - 50.0f) < 1e-4f, "matMulNT C[0,0]");
+        check(std::fabs(C[1] - 6.0f) < 1e-4f, "matMulNT C[0,1]");
+        check(std::fabs(C[2] - 122.0f) < 1e-4f, "matMulNT C[1,0]");
+        check(std::fabs(C[3] - 10.5f) < 1e-4f, "matMulNT C[1,1]");
+
+        // Non-square M != N with larger K
+        constexpr int M = 3;
+        constexpr int N = 5;
+        constexpr int K = 16;
+        std::vector<float> nA(M * K);
+        std::vector<float> nB(N * K);
+        std::vector<float> nC(M * N, 0.0f);
+        for (int i = 0; i < M * K; ++i) nA[i] = static_cast<float>((i % 7) - 3) * 0.5f;
+        for (int i = 0; i < N * K; ++i) nB[i] = static_cast<float>((i % 5) - 2) * 0.25f;
+        check(fic::matMulNT(b, M, N, K, nA.data(), nB.data(), nC.data(), &err), "non-square matMulNT succeeded");
+        bool nonSqOk = true;
+        for (int r = 0; r < M; ++r) {
+            for (int c = 0; c < N; ++c) {
+                float ref = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    ref += nA[r * K + k] * nB[c * K + k];
+                }
+                if (std::fabs(nC[r * N + c] - ref) > 1e-4f) {
+                    nonSqOk = false;
+                }
+            }
+        }
+        check(nonSqOk, "non-square matMulNT matches reference");
+
+        // Multi-tile encode + monotonic progress callback
+        fic::CompressionParams accParams = cpuParams;
+        accParams.backend = b;
+        int prevDone = 0;
+        int lastTotal = 0;
+        bool monotonic = true;
+        const fic::CompressedImage accEnc = fic::encode(
+            src,
+            accParams,
+            [&](int done, int total) {
+                if (done < prevDone) {
+                    monotonic = false;
+                }
+                prevDone = done;
+                lastTotal = total;
+            });
+        check(accEnc.hasValidShape(), "accelerated encode valid");
+        check(accEnc.backendUsed == b, "encoded image records actual backend used");
+        check(monotonic && lastTotal > 0 && prevDone == lastTotal, "accelerated progress is monotonic and completes");
+        const double accPsnr = fic::computePsnr(src, fic::decode(accEnc, 6));
+        check(std::fabs(accPsnr - cpuPsnr) < 0.05, "accelerated encode PSNR matches CPU encode");
+
+        // All-constant image (activeCount == 0)
+        const fic::CompressedImage flatEnc = fic::encode(flatImg, accParams);
+        check(flatEnc.hasValidShape(), "accelerated flat image encode valid");
+        check(flatEnc.channels[0][0].scale == 0.0f && std::fabs(flatEnc.channels[0][0].offset - 123.0f) < 1e-4f,
+              "accelerated flat image sets scale=0 and offset=mean");
+
+        // Mixed constant/textured multi-tile image
+        const fic::CompressedImage mixedEnc = fic::encode(mixedImg, accParams);
+        check(mixedEnc.hasValidShape(), "accelerated mixed image encode valid");
+
+        // Multi-channel YCbCr 4:2:0 parity
+        fic::CompressionParams ycbcrAccParams = ycbcrCpuParams;
+        ycbcrAccParams.backend = b;
+        const fic::CompressedImage ycbcrAccEnc = fic::encode(colorSrc, ycbcrAccParams);
+        check(ycbcrAccEnc.hasValidShape(), "accelerated YCbCr420 encode valid");
+        const double ycbcrAccPsnr = fic::computePsnr(colorSrc, fic::decode(ycbcrAccEnc, 6));
+        check(std::fabs(ycbcrAccPsnr - ycbcrCpuPsnr) < 0.05, "accelerated YCbCr420 PSNR matches CPU");
+
+        // Cancellation flag returns empty result
+        std::atomic<bool> cancelFlag{true};
+        const fic::CompressedImage cancelledEnc = fic::encode(src, accParams, nullptr, &cancelFlag);
+        check(cancelledEnc.empty(), "accelerated encode respects cancelFlag");
+    }
+
+#if defined(FIC_HAVE_ACCELERATE)
+    check(fic::isBackendAvailable(fic::ComputeBackend::AppleAccelerate), "Apple Accelerate is available when FIC_HAVE_ACCELERATE is defined");
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -542,6 +710,7 @@ int main() {
     testYCbCr420RoundTripAndValidation(tempDir);
     testStatefulDecoder();
     testLegacyV1V2V3AndScaleFallback(tempDir);
+    testComputeBackend();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed.\n";

@@ -1,4 +1,5 @@
 #include "core/Codec.h"
+#include "core/ComputeBackend.h"
 #include "qt/ImageConv.h"
 #include "qt/ImageIO.h"
 
@@ -48,8 +49,21 @@ bool parseRawSpec(const QString& spec, int& width, int& height, int& channels) {
 
 void printUsage() {
     std::cerr
-        << "Usage: fic_cli [--ycbcr] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
-        << "       fic_cli [--ycbcr] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n";
+        << "Usage: fic_cli --hwinfo\n"
+        << "       fic_cli [--ycbcr] [--backend <auto|cpu|apple|nvidia|intel>] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
+        << "       fic_cli [--ycbcr] [--backend <auto|cpu|apple|nvidia|intel>] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n";
+}
+
+void printHardwareInfo() {
+    const fic::HardwareInfo& hw = fic::detectHardware();
+    std::cout << "Hardware: " << hw.summary << "\n";
+    std::cout << "Available backends:\n";
+    for (fic::ComputeBackend b : hw.availableBackends) {
+        std::cout << "  - " << fic::backendShortKey(b)
+                  << " (" << fic::backendName(b) << ")"
+                  << (b == hw.preferredBackend ? " [preferred]" : "")
+                  << "\n";
+    }
 }
 
 } // namespace
@@ -61,12 +75,23 @@ int main(int argc, char* argv[]) {
     int rawW = 0;
     int rawH = 0;
     int rawC = 0;
+    fic::ComputeBackend requestedBackend = fic::ComputeBackend::Auto;
 
     while (argIdx < argc) {
         const std::string arg = argv[argIdx];
-        if (arg == "--ycbcr") {
+        if (arg == "--hwinfo") {
+            printHardwareInfo();
+            return 0;
+        } else if (arg == "--ycbcr") {
             useYCbCr = true;
             ++argIdx;
+        } else if (arg == "--backend") {
+            if (argIdx + 1 >= argc || !fic::parseBackendKey(argv[argIdx + 1], requestedBackend)) {
+                std::cerr << "Invalid backend name (expected auto, cpu, apple, nvidia, or intel).\n";
+                printUsage();
+                return 1;
+            }
+            argIdx += 2;
         } else if (arg == "--raw") {
             if (argIdx + 1 >= argc || !parseRawSpec(QString::fromLocal8Bit(argv[argIdx + 1]), rawW, rawH, rawC)) {
                 printUsage();
@@ -88,6 +113,12 @@ int main(int argc, char* argv[]) {
     const QString outputPath = QString::fromLocal8Bit(argv[argIdx + 1]);
 
     fic::CompressionParams params;
+    params.backend = requestedBackend;
+    if (requestedBackend != fic::ComputeBackend::Auto && !fic::isBackendAvailable(requestedBackend)) {
+        std::cerr << "Warning: backend '" << fic::backendName(requestedBackend)
+                  << "' is not available on this machine; falling back to "
+                  << fic::backendName(fic::resolveBackend(requestedBackend)) << ".\n";
+    }
     int decodeIters = 10;
     if ((argc >= argIdx + 3 && !parseStrictPositiveInt(argv[argIdx + 2], params.rangeSize))
         || (argc >= argIdx + 4 && !parseStrictPositiveInt(argv[argIdx + 3], params.domainStep))
@@ -150,6 +181,7 @@ int main(int argc, char* argv[]) {
     std::cout << "Encoded " << compressed.width << "x" << compressed.height
               << " (" << csName
               << ", " << compressed.totalBlocks() << " blocks)"
+              << " | backend=" << fic::backendName(compressed.backendUsed)
               << " | bitrate=" << bpp << " bpp"
               << " | ratio=" << ratio << ":1"
               << " | encode=" << encMs << "ms"

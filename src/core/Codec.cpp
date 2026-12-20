@@ -1,10 +1,12 @@
 #include "core/Codec.h"
+#include "core/ComputeBackend.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <optional>
 #include <thread>
@@ -322,7 +324,8 @@ std::vector<BlockTransform> encodePlane(
     int step,
     float maxScale,
     const ProgressCallback& onProgress,
-    const std::atomic<bool>* cancelFlag) {
+    const std::atomic<bool>* cancelFlag,
+    ComputeBackend* backendUsedOut) {
 
     const int gridW = input.width / r;
     const int gridH = input.height / r;
@@ -342,8 +345,223 @@ std::vector<BlockTransform> encodePlane(
         : static_cast<int>(std::max(1u, hw));
     const int actualThreads = std::min(workerCount, totalBlocks);
 
-    std::atomic<int> nextBlock{0};
-    std::atomic<int> completedBlocks{0};
+    const ComputeBackend activeBackend = resolveBackend(params.backend);
+    ComputeBackend actualBackendUsed = ComputeBackend::Cpu;
+    int fallbackStartBlock = 0;
+
+    // Accelerated batched matrix multiplication path:
+    // Computes dotMatrix = R_tile * D^T for tiles of centered range blocks against
+    // the contiguous DomainPool using Apple Accelerate, NVIDIA CUDA, or Intel oneMKL.
+    if (activeBackend != ComputeBackend::Cpu && pool.entryCount >= 1) {
+        MatMulBContext bCtx;
+        std::string initErr;
+        const bool ctxReady = bCtx.init(
+            activeBackend,
+            pool.entryCount,
+            blockLen,
+            pool.centeredPixels.data(),
+            &initErr);
+
+        bool backendFailed = false;
+        if (!ctxReady) {
+            std::cerr << "Warning: failed to initialize backend '" << backendName(activeBackend)
+                      << "'; falling back to CPU";
+            if (!initErr.empty()) {
+                std::cerr << " (" << initErr << ")";
+            }
+            std::cerr << ".\n";
+            backendFailed = true;
+        }
+
+        const bool isCuda = (activeBackend == ComputeBackend::NvidiaCuda);
+        const std::size_t kMaxTileBytes = isCuda
+            ? (64u * 1024u * 1024u)  // 64 MiB cap for GPU batching
+            : (16u * 1024u * 1024u); // 16 MiB scratch cap for CPU BLAS
+        const std::size_t kPreferredTileRows = isCuda ? 256u : 64u;
+        const std::size_t rowBytes = static_cast<std::size_t>(pool.entryCount) * sizeof(float);
+        const std::size_t maxRowsByMem = rowBytes > 0
+            ? std::max<std::size_t>(1u, kMaxTileBytes / rowBytes)
+            : 1u;
+        const int tileSize = static_cast<int>(std::min<std::size_t>(
+            std::min<std::size_t>(kPreferredTileRows, maxRowsByMem),
+            static_cast<std::size_t>(totalBlocks)));
+
+        std::vector<float> rTile(static_cast<std::size_t>(tileSize) * blockLen);
+        std::vector<float> rMeans(tileSize);
+        std::vector<float> rNormSq(tileSize);
+        std::vector<int> activeBlockIndices;
+        activeBlockIndices.reserve(tileSize);
+        std::vector<float> dotMatrix;
+        dotMatrix.reserve(static_cast<std::size_t>(tileSize) * pool.entryCount);
+
+        int completed = 0;
+
+        for (int tileStart = 0; tileStart < totalBlocks && !backendFailed; tileStart += tileSize) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                return {};
+            }
+
+            const int tileEnd = std::min(tileStart + tileSize, totalBlocks);
+            activeBlockIndices.clear();
+            int activeCount = 0;
+
+            for (int bIdx = tileStart; bIdx < tileEnd; ++bIdx) {
+                const int gx = bIdx % gridW;
+                const int gy = bIdx / gridW;
+                const int rx = gx * r;
+                const int ry = gy * r;
+
+                float* dstRow = rTile.data() + static_cast<std::size_t>(activeCount) * blockLen;
+                float rSum = 0.0f;
+                for (int y = 0; y < r; ++y) {
+                    for (int x = 0; x < r; ++x) {
+                        const float v = input.at(rx + x, ry + y);
+                        dstRow[y * r + x] = v;
+                        rSum += v;
+                    }
+                }
+                const float mean = rSum / static_cast<float>(blockLen);
+
+                float normSq = 0.0f;
+                for (int i = 0; i < blockLen; ++i) {
+                    const float v = dstRow[i] - mean;
+                    dstRow[i] = v;
+                    normSq += v * v;
+                }
+
+                if (normSq <= kVarianceEpsilon) {
+                    BlockTransform best;
+                    best.domainX = 0;
+                    best.domainY = 0;
+                    best.symmetry = 0;
+                    best.scale = 0.0f;
+                    best.offset = mean;
+                    transforms[bIdx] = best;
+                } else {
+                    rMeans[activeCount] = mean;
+                    rNormSq[activeCount] = normSq;
+                    activeBlockIndices.push_back(bIdx);
+                    ++activeCount;
+                }
+            }
+
+            if (activeCount > 0) {
+                dotMatrix.resize(static_cast<std::size_t>(activeCount) * pool.entryCount);
+                std::string backendErr;
+                if (!matMulNT(
+                        activeBackend,
+                        activeCount,
+                        pool.entryCount,
+                        blockLen,
+                        rTile.data(),
+                        pool.centeredPixels.data(),
+                        dotMatrix.data(),
+                        &backendErr,
+                        &bCtx)) {
+                    std::cerr << "Warning: backend '" << backendName(activeBackend)
+                              << "' failed at runtime; falling back to CPU";
+                    if (!backendErr.empty()) {
+                        std::cerr << " (" << backendErr << ")";
+                    }
+                    std::cerr << ".\n";
+                    fallbackStartBlock = tileStart;
+                    backendFailed = true;
+                    break;
+                }
+
+                if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                    return {};
+                }
+
+                auto selectBest = [&](int rowStart, int rowEnd) {
+                    for (int row = rowStart; row < rowEnd; ++row) {
+                        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                            return;
+                        }
+                        const int bIdx = activeBlockIndices[row];
+                        const float mean = rMeans[row];
+                        const float normSq = rNormSq[row];
+                        const float* dots = dotMatrix.data() + static_cast<std::size_t>(row) * pool.entryCount;
+
+                        float bestError = std::numeric_limits<float>::infinity();
+                        BlockTransform best;
+
+                        for (int e = 0; e < pool.entryCount; ++e) {
+                            if ((e & 255) == 0 && cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                                return;
+                            }
+                            const float dNormSq = pool.normSq[e];
+                            if (dNormSq <= kVarianceEpsilon) {
+                                continue;
+                            }
+                            const float dot = dots[e];
+                            const float scale = std::clamp(dot / dNormSq, -maxScale, maxScale);
+                            const float err = normSq - 2.0f * scale * dot + scale * scale * dNormSq;
+
+                            if (err < bestError) {
+                                bestError = err;
+                                best.domainX = pool.domainX[e];
+                                best.domainY = pool.domainY[e];
+                                best.symmetry = pool.symmetry[e];
+                                best.scale = scale;
+                                best.offset = mean - scale * pool.means[e];
+                            }
+                        }
+
+                        transforms[bIdx] = best;
+                    }
+                };
+
+                const int scanThreads = std::min(actualThreads, activeCount);
+                if (scanThreads <= 1 || pool.entryCount < 512) {
+                    selectBest(0, activeCount);
+                } else {
+                    std::vector<std::thread> threads;
+                    threads.reserve(scanThreads);
+                    const int chunk = (activeCount + scanThreads - 1) / scanThreads;
+                    for (int t = 0; t < scanThreads; ++t) {
+                        const int rs = t * chunk;
+                        const int re = std::min(rs + chunk, activeCount);
+                        if (rs < re) {
+                            threads.emplace_back(selectBest, rs, re);
+                        }
+                    }
+                    for (auto& th : threads) {
+                        th.join();
+                    }
+                }
+            }
+
+            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                return {};
+            }
+
+            completed = tileEnd;
+            if (onProgress) {
+                onProgress(completed, totalBlocks);
+            }
+        }
+
+        if (!backendFailed) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                return {};
+            }
+            actualBackendUsed = activeBackend;
+            if (backendUsedOut) {
+                *backendUsedOut = actualBackendUsed;
+            }
+            return transforms;
+        }
+        // Resume remaining blocks on the portable CPU implementation so completed
+        // tiles are preserved and progress remains monotonic.
+    }
+
+    if (backendUsedOut) {
+        *backendUsedOut = ComputeBackend::Cpu;
+    }
+
+    std::atomic<int> nextBlock{fallbackStartBlock};
+    std::atomic<int> completedBlocks{fallbackStartBlock};
 
     auto worker = [&]() {
         std::vector<float> rCentered(blockLen);
@@ -747,6 +965,8 @@ CompressedImage encode(
     const int totalBlocksAll = static_cast<int>(totalBlocksSize);
 
     result.channels.reserve(numChannels);
+    const ComputeBackend requestedResolved = resolveBackend(params.backend);
+    result.backendUsed = requestedResolved;
     int completedOffset = 0;
     for (int ch = 0; ch < numChannels; ++ch) {
         if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
@@ -761,10 +981,14 @@ CompressedImage encode(
             };
         }
 
+        ComputeBackend channelBackend = requestedResolved;
         auto transforms = encodePlane(
-            *planes[ch], params, r, step, maxScale, channelProgress, cancelFlag);
+            *planes[ch], params, r, step, maxScale, channelProgress, cancelFlag, &channelBackend);
         if (transforms.empty()) {
             return {};
+        }
+        if (channelBackend == ComputeBackend::Cpu && result.backendUsed != ComputeBackend::Cpu) {
+            result.backendUsed = ComputeBackend::Cpu;
         }
         completedOffset += static_cast<int>(transforms.size());
         result.channels.push_back(std::move(transforms));

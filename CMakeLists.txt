@@ -12,10 +12,16 @@ set(CMAKE_AUTORCC ON)
 find_package(Threads REQUIRED)
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Test)
 
+option(FIC_ENABLE_ACCELERATE "Enable Apple Accelerate BLAS backend on macOS" ON)
+option(FIC_ENABLE_CUDA "Enable NVIDIA CUDA/cuBLAS backend if available" ON)
+option(FIC_ENABLE_MKL "Enable Intel oneMKL backend if available" ON)
+
 # Core codec library (no Qt dependency so it can be reused by CLI/GPU backends)
 add_library(fic_core STATIC
     src/core/Codec.cpp
     src/core/Codec.h
+    src/core/ComputeBackend.cpp
+    src/core/ComputeBackend.h
     src/core/Types.h
 )
 
@@ -29,6 +35,50 @@ target_link_libraries(fic_core
         Threads::Threads
 )
 
+# Platform parallel matrix-acceleration backends (optional, auto-detected)
+set(FIC_ACCELERATE_ENABLED OFF)
+if(APPLE AND FIC_ENABLE_ACCELERATE)
+    find_library(ACCELERATE_FRAMEWORK Accelerate)
+    if(ACCELERATE_FRAMEWORK)
+        message(STATUS "FIC backend enabled: Apple Accelerate (${ACCELERATE_FRAMEWORK})")
+        set(FIC_ACCELERATE_ENABLED ON)
+        target_compile_definitions(fic_core PRIVATE FIC_HAVE_ACCELERATE=1)
+        target_link_libraries(fic_core PRIVATE ${ACCELERATE_FRAMEWORK})
+    endif()
+endif()
+
+if(FIC_ENABLE_CUDA)
+    include(CheckLanguage)
+    check_language(CUDA)
+    if(CMAKE_CUDA_COMPILER)
+        find_package(CUDAToolkit QUIET)
+        if(CUDAToolkit_FOUND)
+            enable_language(CUDA)
+            message(STATUS "FIC backend enabled: NVIDIA CUDA/cuBLAS (${CUDAToolkit_VERSION})")
+            set_target_properties(fic_core PROPERTIES
+                CUDA_STANDARD 17
+                CUDA_STANDARD_REQUIRED ON
+            )
+            target_sources(fic_core PRIVATE src/core/ComputeBackendCuda.cu)
+            target_compile_definitions(fic_core PRIVATE FIC_HAVE_CUDA=1)
+            target_link_libraries(fic_core PRIVATE CUDA::cudart CUDA::cublas)
+        endif()
+    endif()
+endif()
+
+# Avoid including both <Accelerate/Accelerate.h> and <mkl.h> in the same TU
+# because both declare overlapping CBLAS symbols.
+if(FIC_ENABLE_MKL AND NOT FIC_ACCELERATE_ENABLED)
+    find_package(MKL CONFIG QUIET)
+    if(MKL_FOUND)
+        message(STATUS "FIC backend enabled: Intel oneMKL")
+        target_compile_definitions(fic_core PRIVATE FIC_HAVE_MKL=1)
+        target_link_libraries(fic_core PRIVATE MKL::MKL)
+    endif()
+elseif(FIC_ENABLE_MKL AND FIC_ACCELERATE_ENABLED)
+    message(STATUS "FIC backend skipped: Intel oneMKL (Apple Accelerate already enabled)")
+endif()
+
 if(MSVC)
     set(FIC_WARN_FLAGS /W4)
 else()
@@ -36,9 +86,9 @@ else()
 endif()
 
 if(MSVC)
-    target_compile_options(fic_core PRIVATE ${FIC_WARN_FLAGS} /O2)
+    target_compile_options(fic_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${FIC_WARN_FLAGS}> $<$<COMPILE_LANGUAGE:CXX>:/O2>)
 else()
-    target_compile_options(fic_core PRIVATE ${FIC_WARN_FLAGS})
+    target_compile_options(fic_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${FIC_WARN_FLAGS}>)
 endif()
 
 # Qt6 desktop GUI application
@@ -80,6 +130,9 @@ add_executable(fic_core_tests
 )
 
 target_compile_options(fic_core_tests PRIVATE ${FIC_WARN_FLAGS})
+if(FIC_ACCELERATE_ENABLED)
+    target_compile_definitions(fic_core_tests PRIVATE FIC_HAVE_ACCELERATE=1)
+endif()
 
 target_link_libraries(fic_core_tests
     PRIVATE

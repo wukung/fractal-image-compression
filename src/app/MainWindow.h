@@ -63,6 +63,7 @@ private:
     void updateDecodeMetrics(double psnr, qint64 decodeMs, bool finalStep);
     void setColorModeCombo(fic::ColorSpace mode);
     [[nodiscard]] fic::ColorSpace currentColorSpace() const;
+    [[nodiscard]] fic::ComputeBackend currentBackend() const;
     [[nodiscard]] bool isBusy() const noexcept;
     void updatePreviewLabels();
     void updateOriginalPreview();
@@ -76,6 +77,7 @@ private:
     QProgressBar* m_progressBar = nullptr;
 
     QComboBox* m_colorModeCombo = nullptr;
+    QComboBox* m_backendCombo = nullptr;
     QComboBox* m_rangeSizeCombo = nullptr;
     QSpinBox* m_domainStepSpin = nullptr;
     QSpinBox* m_iterationsSpin = nullptr;
@@ -100,6 +102,7 @@ private:
     std::unique_ptr<fic::Decoder> m_decoder;
     int m_decodeTargetIters = 0;
     qint64 m_lastEncodeMs = -1;
+    fic::ComputeBackend m_lastBackend = fic::ComputeBackend::Auto;
     std::chrono::steady_clock::duration m_accumDecodeDuration{};
 
     bool m_busy = false;
