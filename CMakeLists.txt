@@ -19,10 +19,13 @@ option(FIC_ENABLE_MKL "Enable Intel oneMKL backend if available" ON)
 
 # Core codec library (no Qt dependency so it can be reused by CLI/GPU backends)
 add_library(fic_core STATIC
+    src/core/BlockOps.h
     src/core/Codec.cpp
     src/core/Codec.h
     src/core/ComputeBackend.cpp
     src/core/ComputeBackend.h
+    src/core/CpuDomainSearch.cpp
+    src/core/CpuDomainSearch.h
     src/core/Types.h
 )
 
