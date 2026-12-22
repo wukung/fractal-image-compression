@@ -50,8 +50,8 @@ bool parseRawSpec(const QString& spec, int& width, int& height, int& channels) {
 void printUsage() {
     std::cerr
         << "Usage: fic_cli --hwinfo\n"
-        << "       fic_cli [--ycbcr] [--backend <auto|cpu|metal|apple|nvidia|intel>] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
-        << "       fic_cli [--ycbcr] [--backend <auto|cpu|metal|apple|nvidia|intel>] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n";
+        << "       fic_cli [--ycbcr] [--fast] [--backend <auto|cpu|metal|apple|nvidia|intel>] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
+        << "       fic_cli [--ycbcr] [--fast] [--backend <auto|cpu|metal|apple|nvidia|intel>] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n";
 }
 
 void printHardwareInfo() {
@@ -71,6 +71,7 @@ void printHardwareInfo() {
 int main(int argc, char* argv[]) {
     int argIdx = 1;
     bool useYCbCr = false;
+    bool useFastSearch = false;
     bool isRaw = false;
     int rawW = 0;
     int rawH = 0;
@@ -84,6 +85,9 @@ int main(int argc, char* argv[]) {
             return 0;
         } else if (arg == "--ycbcr") {
             useYCbCr = true;
+            ++argIdx;
+        } else if (arg == "--fast") {
+            useFastSearch = true;
             ++argIdx;
         } else if (arg == "--backend") {
             if (argIdx + 1 >= argc || !fic::parseBackendKey(argv[argIdx + 1], requestedBackend)) {
@@ -114,7 +118,13 @@ int main(int argc, char* argv[]) {
 
     fic::CompressionParams params;
     params.backend = requestedBackend;
-    if (requestedBackend != fic::ComputeBackend::Auto && !fic::isBackendAvailable(requestedBackend)) {
+    if (useFastSearch) {
+        params.searchMode = fic::SearchMode::Fast;
+        if (requestedBackend != fic::ComputeBackend::Auto && requestedBackend != fic::ComputeBackend::Cpu) {
+            std::cerr << "Warning: --fast always runs on the CPU; ignoring --backend.\n";
+        }
+    }
+    if (!useFastSearch && requestedBackend != fic::ComputeBackend::Auto && !fic::isBackendAvailable(requestedBackend)) {
         std::cerr << "Warning: backend '" << fic::backendName(requestedBackend)
                   << "' is not available on this machine; falling back to "
                   << fic::backendName(fic::resolveBackend(requestedBackend)) << ".\n";
@@ -182,6 +192,7 @@ int main(int argc, char* argv[]) {
               << " (" << csName
               << ", " << compressed.totalBlocks() << " blocks)"
               << " | backend=" << fic::backendName(compressed.backendUsed)
+              << " | search=" << (useFastSearch ? "fast" : "full")
               << " | bitrate=" << bpp << " bpp"
               << " | ratio=" << ratio << ":1"
               << " | encode=" << encMs << "ms"

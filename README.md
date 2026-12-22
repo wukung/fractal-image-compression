@@ -34,9 +34,11 @@ open ./build/fic_gui.app
 
 CLI:
 ```bash
-./build/fic_cli [--ycbcr] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]
-./build/fic_cli [--ycbcr] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]
+./build/fic_cli [--ycbcr] [--fast] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]
+./build/fic_cli [--ycbcr] [--fast] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]
 ```
+
+`--fast` (GUI: Search > Fast) only compares blocks with a similar quadrant brightness order. It always runs on the CPU; in our tests it encoded about 4-5x faster for a PSNR loss under 0.1 dB.
 
 ## Next Steps
 

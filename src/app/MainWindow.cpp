@@ -3,6 +3,7 @@
 #include "core/ComputeBackend.h"
 #include "qt/ImageIO.h"
 
+#include <QAbstractItemView>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -88,10 +89,21 @@ void MainWindow::buildUi() {
         }
     }
     m_backendCombo->setToolTip(QString("Detected: %1").arg(QString::fromStdString(hw.summary)));
+    // Keep the toolbar narrow; the popup still shows full backend names.
+    m_backendCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_backendCombo->setMinimumContentsLength(12);
+    m_backendCombo->view()->setMinimumWidth(m_backendCombo->view()->sizeHintForColumn(0) + 24);
 
     m_rangeSizeCombo = new QComboBox(controlsBox);
     m_rangeSizeCombo->addItem("4 x 4", 4);
     m_rangeSizeCombo->addItem("8 x 8", 8);
+
+    m_searchModeCombo = new QComboBox(controlsBox);
+    m_searchModeCombo->addItem("Full", static_cast<int>(fic::SearchMode::Full));
+    m_searchModeCombo->addItem("Fast (CPU)", static_cast<int>(fic::SearchMode::Fast));
+    m_searchModeCombo->setToolTip(
+        "Fast compares only blocks with a similar brightness layout. It always runs on the CPU "
+        "and slightly lowers PSNR.");
 
     m_domainStepSpin = new QSpinBox(controlsBox);
     m_domainStepSpin->setRange(1, 16);
@@ -131,6 +143,8 @@ void MainWindow::buildUi() {
     controlsLayout->addWidget(m_colorModeCombo);
     controlsLayout->addWidget(new QLabel("Backend:", controlsBox));
     controlsLayout->addWidget(m_backendCombo);
+    controlsLayout->addWidget(new QLabel("Search:", controlsBox));
+    controlsLayout->addWidget(m_searchModeCombo);
     controlsLayout->addWidget(new QLabel("Range:", controlsBox));
     controlsLayout->addWidget(m_rangeSizeCombo);
     controlsLayout->addWidget(new QLabel("Domain Step:", controlsBox));
@@ -193,6 +207,7 @@ void MainWindow::buildUi() {
     connect(m_saveFicBtn, &QPushButton::clicked, this, &MainWindow::onSaveFic);
     connect(m_openFicBtn, &QPushButton::clicked, this, &MainWindow::onOpenFic);
     connect(m_saveImgBtn, &QPushButton::clicked, this, &MainWindow::onSaveReconstructed);
+    connect(m_searchModeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::updateBackendEnabled);
     connect(m_iterationsSpin, &QSpinBox::valueChanged, this, &MainWindow::onRedecodeChanged);
     connect(m_iterDelaySpin, &QDoubleSpinBox::valueChanged, this, &MainWindow::onIterDelayChanged);
     connect(m_colorModeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onColorModeChanged);
@@ -374,6 +389,7 @@ void MainWindow::onEncodeClicked() {
     params.domainStep = m_domainStepSpin->value();
     params.colorSpace = currentColorSpace();
     params.backend = currentBackend();
+    params.searchMode = currentSearchMode();
     m_lastBackend = fic::ComputeBackend::Cpu;
     const int decodeIters = m_iterationsSpin->value();
 
@@ -710,6 +726,15 @@ fic::ColorSpace MainWindow::currentColorSpace() const {
     return static_cast<fic::ColorSpace>(m_colorModeCombo->currentData().toInt());
 }
 
+fic::SearchMode MainWindow::currentSearchMode() const {
+    return static_cast<fic::SearchMode>(m_searchModeCombo->currentData().toInt());
+}
+
+void MainWindow::updateBackendEnabled() {
+    // Fast search ignores the backend selection.
+    m_backendCombo->setEnabled(!m_busy && currentSearchMode() == fic::SearchMode::Full);
+}
+
 fic::ComputeBackend MainWindow::currentBackend() const {
     if (!m_backendCombo) {
         return fic::ComputeBackend::Auto;
@@ -754,7 +779,8 @@ void MainWindow::setBusy(bool busy) {
     m_openBtn->setEnabled(!busy);
     m_openFicBtn->setEnabled(!busy);
     m_colorModeCombo->setEnabled(!busy && hasImageSource);
-    m_backendCombo->setEnabled(!busy);
+    m_searchModeCombo->setEnabled(!busy);
+    updateBackendEnabled();
     m_rangeSizeCombo->setEnabled(!busy);
     m_domainStepSpin->setEnabled(!busy);
     m_encodeBtn->setEnabled(!busy && hasImageSource);

@@ -2,6 +2,7 @@
 
 #include "core/Types.h"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -38,26 +39,41 @@ using AlignedFloats = std::vector<float, AlignedAllocator<float, 64>>;
 
 inline constexpr int kPanelLanes = 16;
 
+// Ranking the brightness of a block's 4 quadrants gives 24 orderings. Rotating or
+// flipping each block to a canonical orientation folds them into 3 classes.
+inline constexpr int kBlockClasses = 3;
+
 // Stores each non-flat domain once; the 8 symmetries are applied to range blocks.
 // Domains are grouped into panels of kPanelLanes, with pixels interleaved so that
 // pixels[panel * blockLen * 16 + k * 16 + lane] is pixel k of one domain. Unused
-// lanes in the last panel are zero and can never win the search.
+// lanes are zero and can never win the search.
+//
+// A classified pool stores each domain in canonical orientation and groups domains
+// by class, starting every class on a new panel.
 struct CompactDomainPool {
     bool valid = false; // False if unsupported or cancelled; true even if all domains are flat
     int blockSize = 0;
     int blockLen = 0;
-    int domainCount = 0;
+    int domainCount = 0; // Stored domains, excluding unused lanes
     int panelCount = 0;
     AlignedFloats pixels;
     AlignedFloats normSq;
     AlignedFloats invNormSq;
+    // Indexed by RangeMatch::domainIndex, including unused lanes.
     std::vector<float> means;
     std::vector<std::uint16_t> domainX;
     std::vector<std::uint16_t> domainY;
+
+    // Only set for classified pools.
+    bool classified = false;
+    std::vector<std::uint8_t> canonicalSymmetry; // Symmetry that was applied to each stored domain
+    std::array<int, kBlockClasses> classDomainCount{};
+    std::array<int, kBlockClasses + 1> classPanelBegin{};
 };
 
 CompactDomainPool buildCompactDomainPool(
-    const GrayImage& img, int r, int step, const std::atomic<bool>* cancelFlag = nullptr);
+    const GrayImage& img, int r, int step, const std::atomic<bool>* cancelFlag = nullptr,
+    bool classified = false);
 
 enum class SimdLevel : std::uint8_t { Portable, Avx2Fma };
 
@@ -72,12 +88,28 @@ struct RangeMatch {
 };
 
 // Exhaustively searches the pool for `count` centered range blocks (contiguous,
-// blockLen floats each). `scratch` is reusable storage. Returns false if cancelled.
+// blockLen floats each). Works for plain and classified pools. `scratch` is
+// reusable storage. Returns false if cancelled.
 bool searchCompactPool(
     const CompactDomainPool& pool,
     const float* centeredRanges,
     int count,
     float maxScale,
+    SimdLevel level,
+    const std::atomic<bool>* cancelFlag,
+    std::vector<float>& scratch,
+    RangeMatch* out);
+
+// Approximate search of a classified pool: compares each range block only with
+// domains whose quadrant ordering is the same (positive scale) or reversed
+// (negative scale), also trying `orderings - 1` near-tie orderings (1..4 total).
+// Falls back to an exhaustive search for ranges with too few candidates.
+bool searchClassifiedPool(
+    const CompactDomainPool& pool,
+    const float* centeredRanges,
+    int count,
+    float maxScale,
+    int orderings,
     SimdLevel level,
     const std::atomic<bool>* cancelFlag,
     std::vector<float>& scratch,

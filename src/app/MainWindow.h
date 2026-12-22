@@ -64,6 +64,8 @@ private:
     void setColorModeCombo(fic::ColorSpace mode);
     [[nodiscard]] fic::ColorSpace currentColorSpace() const;
     [[nodiscard]] fic::ComputeBackend currentBackend() const;
+    [[nodiscard]] fic::SearchMode currentSearchMode() const;
+    void updateBackendEnabled();
     [[nodiscard]] bool isBusy() const noexcept;
     void updatePreviewLabels();
     void updateOriginalPreview();
@@ -78,6 +80,7 @@ private:
 
     QComboBox* m_colorModeCombo = nullptr;
     QComboBox* m_backendCombo = nullptr;
+    QComboBox* m_searchModeCombo = nullptr;
     QComboBox* m_rangeSizeCombo = nullptr;
     QSpinBox* m_domainStepSpin = nullptr;
     QSpinBox* m_iterationsSpin = nullptr;

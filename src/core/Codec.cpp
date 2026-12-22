@@ -301,6 +301,11 @@ float constantBlockOffset(float mean) noexcept {
     return std::isfinite(mean) ? mean : 0.0f;
 }
 
+// Fast mode only exists as a CPU search, so it overrides the requested backend.
+ComputeBackend selectBackend(const CompressionParams& params) {
+    return params.searchMode == SearchMode::Fast ? ComputeBackend::Cpu : resolveBackend(params.backend);
+}
+
 std::vector<BlockTransform> encodePlane(
     const GrayImage& input,
     const CompressionParams& params,
@@ -315,7 +320,7 @@ std::vector<BlockTransform> encodePlane(
     const int gridH = input.height / r;
     const int totalBlocks = gridW * gridH;
 
-    const ComputeBackend activeBackend = resolveBackend(params.backend);
+    const ComputeBackend activeBackend = selectBackend(params);
 
     // Wrap onProgress with a mutex so concurrent workers invoke it serially
     // and strictly monotonically.
@@ -641,18 +646,25 @@ std::vector<BlockTransform> encodePlane(
         *backendUsedOut = ComputeBackend::Cpu;
     }
 
-    const detail::CompactDomainPool compactPool = detail::buildCompactDomainPool(input, r, step, cancelFlag);
+    const bool fast = params.searchMode == SearchMode::Fast;
+    const detail::CompactDomainPool compactPool =
+        detail::buildCompactDomainPool(input, r, step, cancelFlag, fast);
     if (!compactPool.valid) {
         return {};
     }
     const detail::SimdLevel simdLevel = detail::detectSimdLevel();
 
     // Larger tiles reuse each cached domain panel for more range blocks. Cap the
-    // tile so its 8 symmetry rows stay near L1/L2 size, and so small images still
+    // tile so its range rows stay near L1/L2 size, and so small images still
     // split into enough tiles to keep every worker busy.
     constexpr std::size_t kMaxTileRowBytes = 64u * 1024u;
-    const std::size_t rowBytesPerBlock = 8u * static_cast<std::size_t>(blockLen) * sizeof(float);
-    const int cacheTile = static_cast<int>(std::clamp<std::size_t>(kMaxTileRowBytes / rowBytesPerBlock, 4u, 32u));
+    // Two orderings recover most of the quality lost to near-tie quadrants; more
+    // cost time for little gain (see T4 in Tech.html).
+    constexpr int kFastOrderings = 2;
+    const std::size_t rowsPerBlock = fast ? 2u * static_cast<std::size_t>(kFastOrderings) : 8u;
+    const std::size_t maxTile = 256u / rowsPerBlock;
+    const std::size_t rowBytesPerBlock = rowsPerBlock * static_cast<std::size_t>(blockLen) * sizeof(float);
+    const int cacheTile = static_cast<int>(std::clamp<std::size_t>(kMaxTileRowBytes / rowBytesPerBlock, 4u, maxTile));
     const int balanceTile = std::max(1, totalBlocks / std::max(1, actualThreads) / 4);
     const int cpuTileSize = std::min(cacheTile, balanceTile);
 
@@ -708,9 +720,14 @@ std::vector<BlockTransform> encodePlane(
                 }
             }
 
-            if (!detail::searchCompactPool(
+            const bool completed = fast
+                ? detail::searchClassifiedPool(
+                    compactPool, centered.data(), activeCount, maxScale, kFastOrderings, simdLevel,
+                    cancelFlag, scratch, matches.data())
+                : detail::searchCompactPool(
                     compactPool, centered.data(), activeCount, maxScale, simdLevel,
-                    cancelFlag, scratch, matches.data())) {
+                    cancelFlag, scratch, matches.data());
+            if (!completed) {
                 return;
             }
 
@@ -1057,7 +1074,7 @@ CompressedImage encode(
     const int totalBlocksAll = static_cast<int>(totalBlocksSize);
 
     result.channels.reserve(numChannels);
-    const ComputeBackend requestedResolved = resolveBackend(params.backend);
+    const ComputeBackend requestedResolved = selectBackend(params);
     result.backendUsed = requestedResolved;
     int completedOffset = 0;
     for (int ch = 0; ch < numChannels; ++ch) {

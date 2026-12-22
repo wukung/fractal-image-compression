@@ -82,6 +82,11 @@ enum class ComputeBackend : std::uint8_t {
     AppleMetal = 5,
 };
 
+enum class SearchMode : std::uint8_t {
+    Full = 0, // Compares every range block with every domain and symmetry
+    Fast = 1, // Compares only blocks with similar quadrant brightness order; always runs on the CPU
+};
+
 struct CompressionParams {
     int rangeSize = 4;        // Range block side length (e.g., 4 or 8)
     int domainStep = 4;       // Sliding step in pixels when sampling domain blocks
@@ -89,6 +94,7 @@ struct CompressionParams {
     int threads = 0;          // 0 = auto-detect hardware concurrency
     ColorSpace colorSpace = ColorSpace::Rgb; // Used for 3-channel inputs; ignored for 1-channel
     ComputeBackend backend = ComputeBackend::Auto; // Auto selects best detected platform backend
+    SearchMode searchMode = SearchMode::Full;
 };
 
 struct BlockTransform {

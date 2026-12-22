@@ -928,6 +928,42 @@ void testCpuSearchMatchesBruteForce() {
                 check(ok, "CPU kernel match reproduces brute-force error");
             }
 
+            // Canonical orientation must not change exhaustive results. The fast search
+            // must also be exhaustive when its 4 rows cannot reach 1024 candidates;
+            // with larger pools it may be worse than optimal but must stay consistent.
+            const auto classifiedPool = fic::detail::buildCompactDomainPool(img, r, step, nullptr, true);
+            check(classifiedPool.valid && classifiedPool.domainCount == pool.domainCount,
+                  "classified pool keeps every non-flat domain");
+            for (const bool fast : {false, true}) {
+                std::vector<float> scratch;
+                std::vector<fic::detail::RangeMatch> out(blocks);
+                const auto level = fic::detail::detectSimdLevel();
+                const bool done = fast
+                    ? fic::detail::searchClassifiedPool(
+                        classifiedPool, ranges.data(), blocks, kMaxScale, 2, level, nullptr, scratch, out.data())
+                    : fic::detail::searchCompactPool(
+                        classifiedPool, ranges.data(), blocks, kMaxScale, level, nullptr, scratch, out.data());
+                const bool exhaustive = !fast || pool.domainCount * 4 < 1024;
+                bool ok = done;
+                for (int b = 0; b < blocks && ok; ++b) {
+                    const fic::detail::RangeMatch& m = out[b];
+                    fic::BlockTransform t;
+                    t.offset = img.at(b % 7 * r, b / 7 * r) - ranges[static_cast<std::size_t>(b) * len];
+                    if (m.domainIndex >= 0) {
+                        t.domainX = classifiedPool.domainX[m.domainIndex];
+                        t.domainY = classifiedPool.domainY[m.domainIndex];
+                        t.symmetry = m.symmetry;
+                        t.scale = m.scale;
+                        t.offset -= m.scale * classifiedPool.means[m.domainIndex];
+                    }
+                    const double tol = 1e-4 * normSq[b] + 1e-2;
+                    const double err = normSq[b] + m.score;
+                    ok = std::fabs(rebuildError(t, b) - err) <= tol
+                        && err >= expected[b] - tol && (!exhaustive || near(err, b));
+                }
+                check(ok, "classified pool search matches brute force");
+            }
+
             // End to end: the stored transform must reproduce the optimal error.
             for (const int threads : {1, 4}) {
                 fic::CompressionParams params;
@@ -994,6 +1030,168 @@ void testCpuSearchMatchesBruteForce() {
           "compact pool build respects cancelFlag");
 }
 
+// Checks that the fast search finds the best candidate among exactly those domains
+// whose transformed quadrant order equals the range's order or its reverse.
+void testClassifiedSearch() {
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<float> noise(0.0f, 255.0f); // Continuous, so no quadrant ties
+    constexpr float kMaxScale = 0.99f;
+    constexpr int kRanges = 24;
+
+    for (const int r : {4, 5}) {
+        fic::GrayImage img;
+        img.width = 150;
+        img.height = 150;
+        img.pixels.resize(150u * 150u);
+        for (float& v : img.pixels) {
+            v = noise(rng);
+        }
+        const int len = r * r;
+
+        // Brightness rank of each quadrant, ignoring the middle row/column of odd sizes.
+        const auto quadrantRanks = [r](const std::vector<float>& block) {
+            float sum[4] = {};
+            for (int y = 0; y < r; ++y) {
+                for (int x = 0; x < r; ++x) {
+                    if (2 * x + 1 != r && 2 * y + 1 != r) {
+                        sum[(2 * y > r ? 2 : 0) + (2 * x > r ? 1 : 0)
+                            + (2 * y == r ? 2 : 0) + (2 * x == r ? 1 : 0)] += block[y * r + x];
+                    }
+                }
+            }
+            std::vector<int> ranks(4, 0);
+            for (int a = 0; a < 4; ++a) {
+                for (int b = 0; b < 4; ++b) {
+                    ranks[a] += sum[b] < sum[a] ? 1 : 0;
+                }
+            }
+            return ranks;
+        };
+
+        std::vector<float> ranges(static_cast<std::size_t>(kRanges) * len);
+        std::vector<std::vector<int>> rangeRanks;
+        for (int b = 0; b < kRanges; ++b) {
+            std::vector<float> block(len);
+            float mean = 0.0f;
+            for (int i = 0; i < len; ++i) {
+                block[i] = img.at(b * r + i % r, b * r + i / r);
+                mean += block[i] / static_cast<float>(len);
+            }
+            for (int i = 0; i < len; ++i) {
+                block[i] -= mean;
+                ranges[static_cast<std::size_t>(b) * len + i] = block[i];
+            }
+            rangeRanks.push_back(quadrantRanks(block));
+        }
+
+        std::vector<double> expected(kRanges, 0.0);
+        std::vector<float> dom(len);
+        std::vector<float> placed(len);
+        for (int dy = 0; dy + 2 * r <= img.height; dy += 2) {
+            for (int dx = 0; dx + 2 * r <= img.width; dx += 2) {
+                fic::detail::downsampleDomain(img, dx, dy, r, dom.data());
+                double mean = 0.0;
+                for (float v : dom) mean += v / len;
+                for (int sym = 0; sym < 8; ++sym) {
+                    double dn = 0.0;
+                    for (int i = 0; i < len; ++i) {
+                        int ox = 0;
+                        int oy = 0;
+                        fic::detail::applySymmetry(sym, i % r, i / r, r, ox, oy);
+                        placed[oy * r + ox] = static_cast<float>(dom[i] - mean);
+                        dn += (dom[i] - mean) * (dom[i] - mean);
+                    }
+                    const std::vector<int> ranks = quadrantRanks(placed);
+                    std::vector<int> reversed(4);
+                    for (int q = 0; q < 4; ++q) reversed[q] = 3 - ranks[q];
+                    for (int b = 0; b < kRanges; ++b) {
+                        if (ranks != rangeRanks[b] && reversed != rangeRanks[b]) continue;
+                        double dot = 0.0;
+                        for (int i = 0; i < len; ++i) {
+                            dot += static_cast<double>(placed[i]) * ranges[static_cast<std::size_t>(b) * len + i];
+                        }
+                        const double s = std::clamp(dot / dn, -double(kMaxScale), double(kMaxScale));
+                        expected[b] = std::min(expected[b], s * s * dn - 2.0 * s * dot);
+                    }
+                }
+            }
+        }
+
+        const auto pool = fic::detail::buildCompactDomainPool(img, r, 2, nullptr, true);
+        std::vector<float> scratch;
+        for (const auto level : {fic::detail::SimdLevel::Portable, fic::detail::detectSimdLevel()}) {
+            std::vector<std::vector<fic::detail::RangeMatch>> results;
+            for (int orderings = 1; orderings <= 4; ++orderings) {
+                results.emplace_back(kRanges);
+                check(fic::detail::searchClassifiedPool(
+                          pool, ranges.data(), kRanges, kMaxScale, orderings, level, nullptr,
+                          scratch, results.back().data()),
+                      "classified search completes");
+            }
+            std::vector<fic::detail::RangeMatch> full(kRanges);
+            fic::detail::searchCompactPool(
+                pool, ranges.data(), kRanges, kMaxScale, level, nullptr, scratch, full.data());
+
+            bool matches = true;
+            bool improves = true;
+            int worseThanFull = 0;
+            for (int b = 0; b < kRanges; ++b) {
+                const double tol = 1e-4 * std::fabs(expected[b]) + 1e-2;
+                matches = matches && std::fabs(results[0][b].score - expected[b]) <= tol;
+                for (int k = 1; k < 4; ++k) {
+                    improves = improves && results[k][b].score <= results[k - 1][b].score + tol;
+                }
+                improves = improves && full[b].score <= results[3][b].score + tol;
+                worseThanFull += results[0][b].score > full[b].score + tol ? 1 : 0;
+            }
+            check(matches, "fast search finds the best candidate of the same quadrant order");
+            check(improves, "extra orderings only add candidates");
+            check(worseThanFull > 0, "test exercises the pruned path, not the exhaustive fallback");
+        }
+
+        const std::atomic<bool> cancelled{true};
+        std::vector<fic::detail::RangeMatch> out(kRanges);
+        check(!fic::detail::searchClassifiedPool(
+                  pool, ranges.data(), kRanges, kMaxScale, 2, fic::detail::detectSimdLevel(), &cancelled,
+                  scratch, out.data()),
+              "classified search respects cancelFlag");
+    }
+
+    // End to end: valid, CPU-only, independent of thread count, and close to full quality.
+    fic::Image src = makeSampleImage(200, 200, 1);
+    for (int y = 0; y < 200; ++y) {
+        for (int x = 0; x < 200; ++x) {
+            src.channels[0].at(x, y) = 128.0f
+                + 60.0f * std::sin(0.11f * static_cast<float>(x) + 0.0007f * static_cast<float>(x * y))
+                + 50.0f * std::cos(0.17f * static_cast<float>(y));
+        }
+    }
+    fic::CompressionParams params;
+    params.backend = fic::ComputeBackend::Cpu;
+    const double fullPsnr = fic::computePsnr(src, fic::decode(fic::encode(src, params)));
+    params.backend = fic::ComputeBackend::Auto;
+    params.searchMode = fic::SearchMode::Fast;
+    params.threads = 1;
+    const fic::CompressedImage one = fic::encode(src, params);
+    params.threads = 4;
+    const fic::CompressedImage four = fic::encode(src, params);
+    check(one.hasValidShape() && four.hasValidShape(), "fast encode valid");
+    check(one.backendUsed == fic::ComputeBackend::Cpu, "fast encode reports the CPU backend");
+    check(fic::computePsnr(src, fic::decode(one)) > fullPsnr - 1.0, "fast encode stays close to full PSNR");
+    bool same = one.totalBlocks() == four.totalBlocks();
+    for (std::size_t i = 0; same && i < one.channels[0].size(); ++i) {
+        const auto& a = one.channels[0][i];
+        const auto& b = four.channels[0][i];
+        same = a.domainX == b.domainX && a.domainY == b.domainY && a.symmetry == b.symmetry
+            && a.scale == b.scale && a.offset == b.offset;
+    }
+    check(same, "fast encode does not depend on thread count");
+
+    fic::Image badImg = src;
+    badImg.channels[0].at(9, 9) = std::numeric_limits<float>::quiet_NaN();
+    check(fic::encode(badImg, params).hasValidShape(), "fast encode handles non-finite pixels");
+}
+
 } // namespace
 
 int main() {
@@ -1007,6 +1205,7 @@ int main() {
     testComputeBackend();
     testCpuBatchAndSimdEdgeCases();
     testCpuSearchMatchesBruteForce();
+    testClassifiedSearch();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed.\n";
