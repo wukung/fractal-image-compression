@@ -2,6 +2,7 @@
 #include "core/Codec.h"
 #include "core/ComputeBackend.h"
 #include "core/CpuDomainSearch.h"
+#include "core/Parallel.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1192,6 +1193,130 @@ void testClassifiedSearch() {
     check(fic::encode(badImg, params).hasValidShape(), "fast encode handles non-finite pixels");
 }
 
+void testParallelRows() {
+    constexpr std::size_t kBig = fic::detail::kMinPixelsPerThread;
+    for (const int rows : {0, 1, 2, 7, 100}) {
+        for (const int threads : {0, 1, 3, 16, 200}) {
+            for (const std::size_t pixelsPerRow : {std::size_t{1}, kBig}) {
+                std::vector<std::atomic<int>> visits(rows);
+                std::atomic<int> calls{0};
+                fic::detail::parallelRows(rows, pixelsPerRow, threads, [&](int begin, int end) {
+                    ++calls;
+                    for (int i = begin; i < end; ++i) ++visits[i];
+                });
+                bool once = true;
+                for (const auto& v : visits) once = once && v == 1;
+                check(once, "parallelRows visits every row exactly once");
+                if (threads > 0) {
+                    const int expected = pixelsPerRow == kBig ? std::min(threads, rows) : std::min(1, rows);
+                    check(calls == expected, "parallelRows splits by thread limit and work size");
+                }
+            }
+        }
+    }
+}
+
+// Compares the decoder with a direct implementation of the decoding formula.
+void testDecodeMatchesReference() {
+    std::mt19937 rng(7);
+    for (const auto colorSpace : {fic::ColorSpace::Grayscale, fic::ColorSpace::Rgb, fic::ColorSpace::YCbCr420}) {
+        for (const int r : {2, 3, 4, 8}) {
+            fic::CompressedImage enc;
+            enc.rangeSize = r;
+            enc.domainSize = r * 2;
+            enc.domainStep = 1;
+            enc.colorSpace = colorSpace;
+            enc.width = 400 / (r * 2) * (r * 2); // Large enough to use several threads
+            enc.height = 360 / (r * 2) * (r * 2);
+            enc.channels.resize(colorSpace == fic::ColorSpace::Grayscale ? 1 : 3);
+            for (int c = 0; c < enc.channelCount(); ++c) {
+                enc.channels[c].resize(enc.expectedBlocksForChannel(c));
+                for (auto& t : enc.channels[c]) {
+                    t.domainX = static_cast<std::uint16_t>(rng() % (enc.planeWidth(c) - 2 * r + 1));
+                    t.domainY = static_cast<std::uint16_t>(rng() % (enc.planeHeight(c) - 2 * r + 1));
+                    t.symmetry = static_cast<std::uint8_t>(rng() % 8);
+                    t.scale = static_cast<float>(static_cast<int>(rng() % 199) - 99) / 100.0f;
+                    t.offset = static_cast<float>(rng() % 256);
+                }
+            }
+
+            std::vector<fic::GrayImage> planes(enc.channelCount());
+            for (int c = 0; c < enc.channelCount(); ++c) {
+                fic::GrayImage& cur = planes[c];
+                cur.width = enc.planeWidth(c);
+                cur.height = enc.planeHeight(c);
+                cur.pixels.assign(static_cast<std::size_t>(cur.width) * cur.height, 128.0f);
+                std::vector<float> dom(static_cast<std::size_t>(r) * r);
+                for (int iter = 0; iter < 3; ++iter) {
+                    fic::GrayImage next = cur;
+                    for (std::size_t b = 0; b < enc.channels[c].size(); ++b) {
+                        const auto& t = enc.channels[c][b];
+                        fic::detail::downsampleDomain(cur, t.domainX, t.domainY, r, dom.data());
+                        const int rx = static_cast<int>(b) % enc.gridWidth(c) * r;
+                        const int ry = static_cast<int>(b) / enc.gridWidth(c) * r;
+                        for (int i = 0; i < r * r; ++i) {
+                            int ox = 0;
+                            int oy = 0;
+                            fic::detail::applySymmetry(t.symmetry, i % r, i / r, r, ox, oy);
+                            next.at(rx + ox, ry + oy) = std::clamp(t.scale * dom[i] + t.offset, 0.0f, 255.0f);
+                        }
+                    }
+                    cur = std::move(next);
+                }
+            }
+
+            fic::Decoder single(enc, 1);
+            fic::Decoder multi(enc, 5);
+            fic::Image reused = makeSampleImage(8, 8, 1); // Wrong shape on purpose
+            for (int iter = 0; iter < 3; ++iter) {
+                single.stepOne();
+                multi.stepOne();
+                multi.currentImage(reused);
+            }
+            const fic::Image one = single.currentImage();
+            check(one.hasValidShape() && reused.hasValidShape(), "reference decode shapes valid");
+            bool sameThreads = one.channelCount() == reused.channelCount();
+            for (int c = 0; sameThreads && c < one.channelCount(); ++c) {
+                sameThreads = one.channels[c].pixels == reused.channels[c].pixels;
+            }
+            check(sameThreads, "decode output does not depend on thread count or buffer reuse");
+
+            const auto chroma = [](const fic::GrayImage& p, int x, int y) {
+                const float fx = std::clamp((x + 0.5f) / 2.0f - 0.5f, 0.0f, p.width - 1.0f);
+                const float fy = std::clamp((y + 0.5f) / 2.0f - 0.5f, 0.0f, p.height - 1.0f);
+                const int x0 = static_cast<int>(fx);
+                const int y0 = static_cast<int>(fy);
+                const int x1 = std::min(x0 + 1, p.width - 1);
+                const int y1 = std::min(y0 + 1, p.height - 1);
+                const float top = p.at(x0, y0) + (p.at(x1, y0) - p.at(x0, y0)) * (fx - x0);
+                const float bot = p.at(x0, y1) + (p.at(x1, y1) - p.at(x0, y1)) * (fx - x0);
+                return top + (bot - top) * (fy - y0) - 128.0f;
+            };
+            float maxDiff = 0.0f;
+            for (int y = 0; y < enc.height; ++y) {
+                for (int x = 0; x < enc.width; ++x) {
+                    float expected[3] = {};
+                    if (colorSpace == fic::ColorSpace::YCbCr420) {
+                        const float luma = planes[0].at(x, y);
+                        const float cb = chroma(planes[1], x, y);
+                        const float cr = chroma(planes[2], x, y);
+                        expected[0] = luma + 1.402f * cr;
+                        expected[1] = luma - 0.344136f * cb - 0.714136f * cr;
+                        expected[2] = luma + 1.772f * cb;
+                    } else {
+                        for (int c = 0; c < enc.channelCount(); ++c) expected[c] = planes[c].at(x, y);
+                    }
+                    for (int c = 0; c < one.channelCount(); ++c) {
+                        maxDiff = std::max(maxDiff, std::fabs(
+                            std::clamp(expected[c], 0.0f, 255.0f) - one.channels[c].at(x, y)));
+                    }
+                }
+            }
+            check(maxDiff < 1e-2f, "decode matches the reference formula");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1206,6 +1331,8 @@ int main() {
     testCpuBatchAndSimdEdgeCases();
     testCpuSearchMatchesBruteForce();
     testClassifiedSearch();
+    testParallelRows();
+    testDecodeMatchesReference();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed.\n";

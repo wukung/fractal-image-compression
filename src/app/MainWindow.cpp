@@ -535,16 +535,17 @@ void MainWindow::finishDecodeAnimationImmediately() {
             break;
         }
     }
-    const fic::Image decoded = m_decoder->currentImage();
+    m_decoder->currentImage(m_decodedFrame);
     const auto t1 = std::chrono::steady_clock::now();
     m_accumDecodeDuration += (t1 - t0);
 
-    m_reconstructedImage = fic::qt::toQImage(decoded);
+    m_reconstructedImage = fic::qt::toQImage(m_decodedFrame);
     m_saveImgBtn->setEnabled(!m_reconstructedImage.isNull());
     const double psnr = (m_sourceKind == SourceKind::Image && !m_sourceImage.empty())
-        ? fic::computePsnr(m_sourceImage, decoded)
+        ? fic::computePsnr(m_sourceImage, m_decodedFrame)
         : -1.0;
     const qint64 decodeMs = std::chrono::duration_cast<std::chrono::milliseconds>(m_accumDecodeDuration).count();
+    m_decodedFrame = {};
     updateDecodeMetrics(psnr, decodeMs, true);
     updateReconstructedPreview();
 }
@@ -570,18 +571,19 @@ void MainWindow::onDecodeStepTick() {
         stopDecodeAnimation();
         return;
     }
-    const fic::Image decoded = m_decoder->currentImage();
+    m_decoder->currentImage(m_decodedFrame);
     const auto t1 = std::chrono::steady_clock::now();
     m_accumDecodeDuration += (t1 - t0);
 
-    m_reconstructedImage = fic::qt::toQImage(decoded);
+    m_reconstructedImage = fic::qt::toQImage(m_decodedFrame);
     m_saveImgBtn->setEnabled(!m_reconstructedImage.isNull());
     const double psnr = (m_sourceKind == SourceKind::Image && !m_sourceImage.empty())
-        ? fic::computePsnr(m_sourceImage, decoded)
+        ? fic::computePsnr(m_sourceImage, m_decodedFrame)
         : -1.0;
 
     const bool finalStep = (m_decoder->iteration() >= m_decodeTargetIters);
     if (finalStep) {
+        m_decodedFrame = {};
         stopDecodeAnimation();
     }
     const qint64 decodeMs = std::chrono::duration_cast<std::chrono::milliseconds>(m_accumDecodeDuration).count();
@@ -753,8 +755,9 @@ void MainWindow::updatePreviewLabels() {
 
 void MainWindow::updateOriginalPreview() {
     if (!m_originalImage.isNull()) {
-        const QPixmap px = QPixmap::fromImage(m_originalImage)
-                               .scaled(m_originalLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation);
+        // Scale first so only the small preview is converted to a pixmap.
+        const QPixmap px = QPixmap::fromImage(
+            m_originalImage.scaled(m_originalLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
         m_originalLabel->setPixmap(px);
     } else {
         m_originalLabel->clear();
@@ -764,8 +767,9 @@ void MainWindow::updateOriginalPreview() {
 
 void MainWindow::updateReconstructedPreview() {
     if (!m_reconstructedImage.isNull()) {
-        const QPixmap px = QPixmap::fromImage(m_reconstructedImage)
-                               .scaled(m_reconstructedLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation);
+        // Scale first so only the small preview is converted to a pixmap.
+        const QPixmap px = QPixmap::fromImage(
+            m_reconstructedImage.scaled(m_reconstructedLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
         m_reconstructedLabel->setPixmap(px);
     } else {
         m_reconstructedLabel->clear();

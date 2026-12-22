@@ -18,7 +18,8 @@ using ProgressCallback = std::function<void(int completedBlocks, int totalBlocks
 // Enables live visualization of iterative convergence without recomputing prior steps.
 class Decoder {
 public:
-    explicit Decoder(const CompressedImage& compressed);
+    // threads <= 0 uses one thread per hardware thread; the output never depends on it.
+    explicit Decoder(const CompressedImage& compressed, int threads = 0);
 
     [[nodiscard]] bool isValid() const noexcept { return m_valid; }
     [[nodiscard]] int iteration() const noexcept { return m_iteration; }
@@ -29,6 +30,10 @@ public:
     // Returns the current full-resolution image (converting YCbCr 4:2:0 to RGB if needed).
     [[nodiscard]] Image currentImage() const;
 
+    // Same, but writes into `out` and reuses its buffers. Prefer this when showing
+    // every iteration of a large image.
+    void currentImage(Image& out) const;
+
     // Resets all planes back to mid-gray (128) and iteration to 0.
     void reset();
 
@@ -36,7 +41,7 @@ private:
     CompressedImage m_compressed;
     std::vector<GrayImage> m_currentPlanes;
     std::vector<GrayImage> m_nextPlanes;
-    std::vector<float> m_scratch;
+    int m_threads = 0;
     int m_iteration = 0;
     bool m_valid = false;
 };
@@ -52,7 +57,8 @@ CompressedImage encode(
 // Reconstructs a multi-channel image via iterative fixed-point decoding.
 Image decode(
     const CompressedImage& compressed,
-    int iterations = 10);
+    int iterations = 10,
+    int threads = 0);
 
 // Computes Peak Signal-to-Noise Ratio (dB) across all channels over the
 // overlapping top-left region.

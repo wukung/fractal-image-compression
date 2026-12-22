@@ -2,10 +2,13 @@
 #include "core/Codec.h"
 #include "core/ComputeBackend.h"
 #include "core/CpuDomainSearch.h"
+#include "core/Parallel.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -779,35 +782,68 @@ void decodePlaneStep(
     int r,
     int gridW,
     int gridH,
-    std::vector<float>& downsampled) {
+    int threads) {
 
-    for (int gy = 0; gy < gridH; ++gy) {
-        for (int gx = 0; gx < gridW; ++gx) {
-            const auto& t = transforms[static_cast<std::size_t>(gy) * gridW + gx];
-            downsampleDomain(current, t.domainX, t.domainY, r, downsampled.data());
+    // Every symmetry is linear in (x, y), so its output offsets are an origin plus
+    // fixed steps in x and y.
+    struct Placement {
+        std::ptrdiff_t origin;
+        std::ptrdiff_t stepX;
+        std::ptrdiff_t stepY;
+    };
+    std::array<Placement, 8> placements{};
+    const auto offsetOf = [&](int sym, int x, int y) {
+        int ox = 0;
+        int oy = 0;
+        applySymmetry(sym, x, y, r, ox, oy);
+        return static_cast<std::ptrdiff_t>(oy) * next.width + ox;
+    };
+    for (int sym = 0; sym < 8; ++sym) {
+        const std::ptrdiff_t origin = offsetOf(sym, 0, 0);
+        placements[sym] = {origin, offsetOf(sym, 1, 0) - origin, offsetOf(sym, 0, 1) - origin};
+    }
 
-            const int rx = gx * r;
-            const int ry = gy * r;
-            for (int y = 0; y < r; ++y) {
-                for (int x = 0; x < r; ++x) {
-                    int ox = 0;
-                    int oy = 0;
-                    applySymmetry(t.symmetry, x, y, r, ox, oy);
-                    const float val = t.scale * downsampled[y * r + x] + t.offset;
-                    next.at(rx + ox, ry + oy) = std::clamp(val, 0.0f, 255.0f);
+    // Blocks only read `current` and write their own range in `next`, so rows of
+    // blocks are independent and the result does not depend on the thread count.
+    const std::size_t pixelsPerRow = static_cast<std::size_t>(gridW) * r * r;
+    detail::parallelRows(gridH, pixelsPerRow, threads, [&](int gyBegin, int gyEnd) {
+        for (int gy = gyBegin; gy < gyEnd; ++gy) {
+            for (int gx = 0; gx < gridW; ++gx) {
+                const auto& t = transforms[static_cast<std::size_t>(gy) * gridW + gx];
+                const Placement& place = placements[t.symmetry & 7];
+                float* dst = next.pixels.data()
+                    + static_cast<std::size_t>(gy) * r * next.width + static_cast<std::size_t>(gx) * r
+                    + place.origin;
+                for (int y = 0; y < r; ++y) {
+                    const float* s0 = current.pixels.data()
+                        + static_cast<std::size_t>(t.domainY + y * 2) * current.width + t.domainX;
+                    const float* s1 = s0 + current.width;
+                    for (int x = 0; x < r; ++x) {
+                        const float avg = 0.25f * (s0[x * 2] + s0[x * 2 + 1] + s1[x * 2] + s1[x * 2 + 1]);
+                        dst[y * place.stepY + x * place.stepX] = std::clamp(t.scale * avg + t.offset, 0.0f, 255.0f);
+                    }
                 }
             }
         }
-    }
+    });
 }
 
-double computePlaneMse(const GrayImage& original, const GrayImage& reconstructed, int w, int h) noexcept {
-    double sse = 0.0;
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            const double diff = static_cast<double>(original.at(x, y)) - static_cast<double>(reconstructed.at(x, y));
-            sse += diff * diff;
+double computePlaneMse(const GrayImage& original, const GrayImage& reconstructed, int w, int h) {
+    // Summing whole rows in order keeps the result independent of the thread count.
+    std::vector<double> rowSse(h);
+    detail::parallelRows(h, w, 0, [&](int yBegin, int yEnd) {
+        for (int y = yBegin; y < yEnd; ++y) {
+            double sse = 0.0;
+            for (int x = 0; x < w; ++x) {
+                const double diff = static_cast<double>(original.at(x, y)) - static_cast<double>(reconstructed.at(x, y));
+                sse += diff * diff;
+            }
+            rowSse[y] = sse;
         }
+    });
+    double sse = 0.0;
+    for (double v : rowSse) {
+        sse += v;
     }
     return sse / (static_cast<double>(w) * h);
 }
@@ -886,47 +922,62 @@ void rgbToYCbCr420(const Image& rgb, int w, int h, GrayImage& outY, GrayImage& o
     }
 }
 
-// Bilinearly samples a half-resolution chroma plane at full-resolution (x, y).
-float sampleChromaBilinear(const GrayImage& chroma, int x, int y) noexcept {
-    const float fx = std::clamp(0.5f * (static_cast<float>(x) + 0.5f) - 0.5f, 0.0f, static_cast<float>(chroma.width - 1));
-    const float fy = std::clamp(0.5f * (static_cast<float>(y) + 0.5f) - 0.5f, 0.0f, static_cast<float>(chroma.height - 1));
+// Bilinear sampling position in a half-resolution chroma row or column.
+struct ChromaTap {
+    int i0;
+    int i1;
+    float t;
+};
 
-    const int x0 = static_cast<int>(fx);
-    const int y0 = static_cast<int>(fy);
-    const int x1 = std::min(x0 + 1, chroma.width - 1);
-    const int y1 = std::min(y0 + 1, chroma.height - 1);
-    const float tx = fx - static_cast<float>(x0);
-    const float ty = fy - static_cast<float>(y0);
-
-    const float top = chroma.at(x0, y0) * (1.0f - tx) + chroma.at(x1, y0) * tx;
-    const float bot = chroma.at(x0, y1) * (1.0f - tx) + chroma.at(x1, y1) * tx;
-    return top * (1.0f - ty) + bot * ty;
+std::vector<ChromaTap> buildChromaTaps(int lumaSize, int chromaSize) {
+    std::vector<ChromaTap> taps(lumaSize);
+    for (int i = 0; i < lumaSize; ++i) {
+        const float f = std::clamp(0.5f * (static_cast<float>(i) + 0.5f) - 0.5f, 0.0f, static_cast<float>(chromaSize - 1));
+        const int i0 = static_cast<int>(f);
+        taps[i] = {i0, std::min(i0 + 1, chromaSize - 1), f - static_cast<float>(i0)};
+    }
+    return taps;
 }
 
-Image yCbCr420ToRgb(const GrayImage& yPlane, const GrayImage& cbPlane, const GrayImage& crPlane) {
+// Writes into `rgb`, reusing its buffers when the size already matches.
+void yCbCr420ToRgb(
+    const GrayImage& yPlane, const GrayImage& cbPlane, const GrayImage& crPlane, int threads, Image& rgb) {
     const int w = yPlane.width;
     const int h = yPlane.height;
 
-    Image rgb;
     rgb.channels.resize(3);
-    for (int c = 0; c < 3; ++c) {
-        rgb.channels[c].width = w;
-        rgb.channels[c].height = h;
-        rgb.channels[c].pixels.resize(static_cast<std::size_t>(w) * h);
+    for (GrayImage& plane : rgb.channels) {
+        plane.width = w;
+        plane.height = h;
+        plane.pixels.resize(static_cast<std::size_t>(w) * h);
     }
 
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            const float Y = yPlane.at(x, y);
-            const float cb = sampleChromaBilinear(cbPlane, x, y) - 128.0f;
-            const float cr = sampleChromaBilinear(crPlane, x, y) - 128.0f;
-
-            rgb.channels[0].at(x, y) = std::clamp(Y + 1.402f * cr, 0.0f, 255.0f);
-            rgb.channels[1].at(x, y) = std::clamp(Y - 0.344136f * cb - 0.714136f * cr, 0.0f, 255.0f);
-            rgb.channels[2].at(x, y) = std::clamp(Y + 1.772f * cb, 0.0f, 255.0f);
+    const std::vector<ChromaTap> tapsX = buildChromaTaps(w, cbPlane.width);
+    const std::vector<ChromaTap> tapsY = buildChromaTaps(h, cbPlane.height);
+    detail::parallelRows(h, w, threads, [&](int yBegin, int yEnd) {
+        for (int y = yBegin; y < yEnd; ++y) {
+            const ChromaTap ty = tapsY[y];
+            const std::size_t row = static_cast<std::size_t>(y) * w;
+            const auto sample = [&](const GrayImage& chroma, const ChromaTap& tx) {
+                const float* row0 = chroma.pixels.data() + static_cast<std::size_t>(ty.i0) * chroma.width;
+                const float* row1 = chroma.pixels.data() + static_cast<std::size_t>(ty.i1) * chroma.width;
+                const float top = row0[tx.i0] * (1.0f - tx.t) + row0[tx.i1] * tx.t;
+                const float bot = row1[tx.i0] * (1.0f - tx.t) + row1[tx.i1] * tx.t;
+                return top * (1.0f - ty.t) + bot * ty.t;
+            };
+            const float* luma = yPlane.pixels.data() + row;
+            float* r = rgb.channels[0].pixels.data() + row;
+            float* g = rgb.channels[1].pixels.data() + row;
+            float* b = rgb.channels[2].pixels.data() + row;
+            for (int x = 0; x < w; ++x) {
+                const float cb = sample(cbPlane, tapsX[x]) - 128.0f;
+                const float cr = sample(crPlane, tapsX[x]) - 128.0f;
+                r[x] = std::clamp(luma[x] + 1.402f * cr, 0.0f, 255.0f);
+                g[x] = std::clamp(luma[x] - 0.344136f * cb - 0.714136f * cr, 0.0f, 255.0f);
+                b[x] = std::clamp(luma[x] + 1.772f * cb, 0.0f, 255.0f);
+            }
         }
-    }
-    return rgb;
+    });
 }
 
 bool readTransforms(
@@ -1106,11 +1157,11 @@ CompressedImage encode(
     return result;
 }
 
-Decoder::Decoder(const CompressedImage& compressed)
+Decoder::Decoder(const CompressedImage& compressed, int threads)
     : m_compressed(compressed)
+    , m_threads(threads)
     , m_valid(compressed.hasValidShape()) {
     if (m_valid) {
-        m_scratch.resize(static_cast<std::size_t>(m_compressed.rangeSize) * m_compressed.rangeSize);
         reset();
     }
 }
@@ -1153,7 +1204,7 @@ bool Decoder::stepOne() {
             m_compressed.rangeSize,
             m_compressed.gridWidth(c),
             m_compressed.gridHeight(c),
-            m_scratch);
+            m_threads);
         m_currentPlanes[c].pixels.swap(m_nextPlanes[c].pixels);
     }
     ++m_iteration;
@@ -1161,19 +1212,23 @@ bool Decoder::stepOne() {
 }
 
 Image Decoder::currentImage() const {
-    if (!m_valid) {
-        return {};
-    }
-    if (m_compressed.colorSpace == ColorSpace::YCbCr420) {
-        return yCbCr420ToRgb(m_currentPlanes[0], m_currentPlanes[1], m_currentPlanes[2]);
-    }
     Image result;
-    result.channels = m_currentPlanes;
+    currentImage(result);
     return result;
 }
 
-Image decode(const CompressedImage& compressed, int iterations) {
-    Decoder decoder(compressed);
+void Decoder::currentImage(Image& out) const {
+    if (!m_valid) {
+        out.channels.clear();
+    } else if (m_compressed.colorSpace == ColorSpace::YCbCr420) {
+        yCbCr420ToRgb(m_currentPlanes[0], m_currentPlanes[1], m_currentPlanes[2], m_threads, out);
+    } else {
+        out.channels = m_currentPlanes;
+    }
+}
+
+Image decode(const CompressedImage& compressed, int iterations, int threads) {
+    Decoder decoder(compressed, threads);
     if (!decoder.isValid()) {
         return {};
     }

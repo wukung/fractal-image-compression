@@ -68,6 +68,15 @@ th { color:var(--muted); white-space:nowrap; }
 <li><a href="#t4-verification">驗證</a></li>
 </ul>
 </li>
+<li><a href="#t6">T6 Decode 平行化</a>
+<ul>
+<li><a href="#t6-problem">問題</a></li>
+<li><a href="#t6-method">作法</a></li>
+<li><a href="#t6-results">結果</a></li>
+<li><a href="#t6-decisions">決策</a></li>
+<li><a href="#t6-verification">驗證</a></li>
+</ul>
+</li>
 <li><a href="#issues">已知問題</a></li>
 <li><a href="#options">演算法選項</a></li>
 <li><a href="#history">歷程</a></li>
@@ -87,7 +96,8 @@ th { color:var(--muted); white-space:nowrap; }
 <tr><td>T3</td><td>Metal：r=8 專用 kernel，依工作量切 command buffer</td><td class="todo">待辦</td><td>加快 r=8，改善取消與進度的反應；需要 Mac 驗證</td></tr>
 <tr><td><a href="#t4">T4</a></td><td>分類搜尋（fast 模式）</td><td class="done">完成</td><td>比 T1 再快 4.3–5.1 倍，PSNR 降 0.06–0.09 dB</td></tr>
 <tr><td>T5</td><td>重新評估 <code>Auto</code> 是否優先選 BLAS</td><td class="todo">待辦</td><td>T1 之後 CPU kernel 可能已快過 Accelerate 或 oneMKL，尚未量測</td></tr>
-<tr><td>T6</td><td>Decode 平行化</td><td class="todo">待辦</td><td>目前單執行緒；GUI 在主執行緒 decode</td></tr>
+<tr><td><a href="#t6">T6</a></td><td>Decode 平行化</td><td class="done">完成</td><td>完整 decode 快 2.2–3.2 倍，GUI 播放每格快約 6 倍，像素完全相同</td></tr>
+<tr><td>T7</td><td>GUI 把 decode 移出主執行緒</td><td class="todo">待辦</td><td>大圖一次跑完所有迭代時，介面仍會停住約 0.4 秒</td></tr>
 </tbody></table></div>
 
 <h2 id="t1">T1　CPU 搜尋重寫（2026-12-22）</h2>
@@ -202,6 +212,56 @@ th { color:var(--muted); white-space:nowrap; }
 <li>core 測試在 ASan/UBSan 與 TSan 下通過。</li>
 </ul>
 
+<h2 id="t6">T6　Decode 平行化（2026-12-22）</h2>
+<h3 id="t6-problem">問題</h3>
+<p>Decode 全程單執行緒，GUI 播放時又在主執行緒執行。4096² YCbCr 每播放一格，介面約停住 0.5 秒。迭代本身只占其中一成，其餘是色彩轉換、轉成 <code>QImage</code>、計算 PSNR 與預覽縮放，所以只平行化迭代幫助不大。</p>
+<h3 id="t6-method">作法</h3>
+<ul>
+<li>新增 <code>parallelRows</code>，把影像依列切給多個執行緒，用於迭代、色彩轉換、<code>toQImage</code> 與 PSNR。每個執行緒至少分到 32K 像素，小圖不會為了開執行緒而變慢。</li>
+<li>symmetry 改用起點加固定步距計算位置，不再逐像素執行 switch。</li>
+<li>chroma 放大的取樣位置先算好一份，Cb 與 Cr 共用。</li>
+<li><code>toByte</code> 不再呼叫 <code>lround</code>，迴圈因此可以向量化，結果不變。</li>
+<li>GUI 播放時重複使用同一塊影像 buffer，預覽先縮小再轉成 <code>QPixmap</code>。</li>
+</ul>
+<h3 id="t6-results">結果</h3>
+<p>i5-12400，取 5 次中最快的一次。影像以 r=8 編碼。</p>
+<div class="scroll"><table>
+<thead><tr><th>完整 decode，10 次迭代</th><th class="n">之前</th><th class="n">之後</th><th class="n">加速</th></tr></thead>
+<tbody>
+<tr><td>512² 灰階</td><td class="n">4.0 ms</td><td class="n">1.6 ms</td><td class="n">2.5×</td></tr>
+<tr><td>512² YCbCr</td><td class="n">8.7 ms</td><td class="n">2.7 ms</td><td class="n">3.2×</td></tr>
+<tr><td>2048² 灰階</td><td class="n">124 ms</td><td class="n">56 ms</td><td class="n">2.2×</td></tr>
+<tr><td>2048² YCbCr</td><td class="n">208 ms</td><td class="n">90 ms</td><td class="n">2.3×</td></tr>
+<tr><td>4096² 灰階</td><td class="n">563 ms</td><td class="n">247 ms</td><td class="n">2.3×</td></tr>
+<tr><td>4096² YCbCr</td><td class="n">918 ms</td><td class="n">404 ms</td><td class="n">2.3×</td></tr>
+</tbody></table></div>
+<div class="scroll"><table>
+<thead><tr><th>4096² YCbCr 播放一格</th><th class="n">之前</th><th class="n">之後</th></tr></thead>
+<tbody>
+<tr><td>迭代一次</td><td class="n">58 ms</td><td class="n">21 ms</td></tr>
+<tr><td>色彩轉換</td><td class="n">248 ms</td><td class="n">36 ms</td></tr>
+<tr><td>轉成 QImage</td><td class="n">179 ms</td><td class="n">16 ms</td></tr>
+<tr><td>PSNR</td><td class="n">29 ms</td><td class="n">12 ms</td></tr>
+<tr><td>預覽縮放</td><td class="n">22 ms</td><td class="n">0.3 ms</td></tr>
+<tr><td>合計</td><td class="n">約 536 ms</td><td class="n">約 86 ms</td></tr>
+</tbody></table></div>
+<p>第二張表是各階段分開量測後相加。修改後另在 GUI 裡直接計時：每格最長 103 ms，Delay 設為 0 時一次跑完 10 次迭代共 375 ms。大圖的迭代用 4 個執行緒就接近最快，再增加幾乎沒有改善，研判是受限於記憶體頻寬。</p>
+<h3 id="t6-decisions">決策</h3>
+<div class="scroll"><table>
+<thead><tr><th>決策</th><th>理由與代價</th></tr></thead>
+<tbody>
+<tr><td>每次呼叫才建立執行緒，不用常駐 thread pool</td><td>作法簡單，也沒有生命週期要管理。大圖每個階段都要數毫秒以上，建立執行緒的成本相對很小。</td></tr>
+<tr><td>結果不隨執行緒數改變</td><td>每個 block 只讀上一輪、只寫自己的範圍。PSNR 先逐列加總再依序相加，因此與舊版可能在小數第 9 位有差。</td></tr>
+<tr><td>GUI 仍在主執行緒 decode</td><td>播放的停頓已降到約 0.1 秒。Delay 設為 0 時會一次跑完，大圖仍會停住，另列為 T7。</td></tr>
+</tbody></table></div>
+<h3 id="t6-verification">驗證</h3>
+<ul>
+<li>以真實影像編碼 16 組，decode 後的浮點像素與轉出的 <code>QImage</code> 都與修改前逐 bit 相同。</li>
+<li>新增測試：與直接照公式寫的 decoder 比對（三種色彩模式，r = 2、3、4、8），以及單執行緒與多執行緒的結果完全一致。</li>
+<li>注入 3 種錯誤（symmetry 方向、chroma 取樣、漏掉列），測試全部能抓到。</li>
+<li>core 測試在 ASan/UBSan 與 TSan 下通過。</li>
+</ul>
+
 <h2 id="issues">已知問題</h2>
 <p>以下由程式碼分析得出，尚未在對應硬體上量測。</p>
 <div class="scroll"><table>
@@ -228,7 +288,8 @@ th { color:var(--muted); white-space:nowrap; }
 <div class="scroll"><table>
 <thead><tr><th>日期</th><th>Commit</th><th>內容</th></tr></thead>
 <tbody>
-<tr><td>2026-12-22</td><td><code>feature/classified-domain-search</code></td><td>T4：分類搜尋（fast 模式）</td></tr>
+<tr><td>2026-12-22</td><td><code>feature/parallel-decode</code></td><td>T6：Decode 平行化</td></tr>
+<tr><td>2026-12-22</td><td><code>b4e62a4</code></td><td>T4：分類搜尋（fast 模式）</td></tr>
 <tr><td>2026-12-22</td><td><code>dc4c0f6</code></td><td>T1：CPU 精簡 domain pool 與 SoA panel 搜尋</td></tr>
 <tr><td>2026-12-22</td><td><code>7ca47c5</code></td><td>BLAS backend 的 2D (M, N) tiling</td></tr>
 <tr><td>2026-12-22</td><td><code>6759bf1</code></td><td>執行期偵測 AVX2+FMA，4 個 range 一批（已由 T1 取代）</td></tr>

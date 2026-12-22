@@ -3,7 +3,7 @@
 A C++20 implementation of Fractal Image Compression (PIFS) with a Qt6 Widgets GUI, built around the space-for-time design from your Notion notes:
 
 - Precomputes downsampled domain blocks with their DC means and squared norms. The CPU search stores each domain once in interleaved 16-domain SIMD panels and applies the 8 dihedral ($D_4$) symmetries to range blocks (runtime AVX2+FMA, with a portable fallback).
-- Multi-threaded CPU encoding via `std::thread` with progress reporting and cancellation.
+- Multi-threaded CPU encoding and decoding via `std::thread`, with progress reporting and cancellation for encoding.
 - Qt6 desktop GUI (`fic_gui`) for loading images, configuring parameters, running encode/decode asynchronously, visualizing each reconstruction iteration with an adjustable pause delay (`Delay` / `Replay`), inspecting PSNR & timings, and saving/loading `.fic` files.
 - Supports common image formats via installed Qt6 image plugins (PNG, JPEG, TIFF, BMP, WebP, GIF, Netpbm, AVIF/HEIF, camera RAW via `kimg_raw`, etc.) as well as headerless 8-bit `.raw` / `.bin` pixel data.
 - Supports grayscale, planar RGB, and chroma-subsampled BT.601 YCbCr 4:2:0 color images through a unified multi-channel codec API.

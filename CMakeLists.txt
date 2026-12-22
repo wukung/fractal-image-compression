@@ -26,6 +26,7 @@ add_library(fic_core STATIC
     src/core/ComputeBackend.h
     src/core/CpuDomainSearch.cpp
     src/core/CpuDomainSearch.h
+    src/core/Parallel.h
     src/core/Types.h
 )
 
