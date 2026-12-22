@@ -727,6 +727,93 @@ void testComputeBackend() {
 #endif
 }
 
+void testCpuBatchAndSimdEdgeCases() {
+    // 1. Odd rangeSize (3 and 5) exercises AVX2 scalar tail (blockLen not multiple of 8).
+    for (int r : {3, 5, 8}) {
+        const int w = r * 5; // 5 blocks wide -> totalBlocks = 25 (not multiple of 4)
+        const int h = r * 5;
+        const fic::Image src = makeSampleImage(w, h, 1);
+        fic::CompressionParams params;
+        params.rangeSize = r;
+        params.domainStep = 2;
+        params.backend = fic::ComputeBackend::Cpu;
+        params.threads = 4;
+
+        const fic::CompressedImage enc = fic::encode(src, params);
+        check(enc.hasValidShape() && enc.totalBlocks() == 25, "odd/partial batch encode valid");
+        check(!fic::decode(enc, 4).empty(), "odd/partial batch decode valid");
+    }
+
+    // 2. Mixed flat + active blocks inside the same 4-block batch (activeCount in {1, 2, 3}).
+    {
+        fic::Image mixed = makeSampleImage(16, 16, 1); // 4x4 = 16 blocks (4 batches of 4)
+        auto flattenBlock = [&](int gx, int gy, float val) {
+            for (int y = 0; y < 4; ++y) {
+                for (int x = 0; x < 4; ++x) {
+                    mixed.channels[0].at(gx * 4 + x, gy * 4 + y) = val;
+                }
+            }
+        };
+        flattenBlock(0, 0, 100.0f); flattenBlock(1, 0, 100.0f); flattenBlock(2, 0, 100.0f);
+        flattenBlock(0, 1, 120.0f); flattenBlock(1, 1, 120.0f);
+        flattenBlock(0, 2, 140.0f);
+
+        fic::CompressionParams params;
+        params.rangeSize = 4;
+        params.domainStep = 4;
+        params.backend = fic::ComputeBackend::Cpu;
+        const fic::CompressedImage enc = fic::encode(mixed, params);
+        check(enc.hasValidShape(), "mixed flat/active batch encode valid");
+        check(!fic::decode(enc, 4).empty(), "mixed flat/active batch decode valid");
+    }
+
+    // 3. All-constant image (bestIdx == -1, PSNR == Inf).
+    {
+        fic::Image flat = makeSampleImage(16, 16, 1);
+        std::fill(flat.channels[0].pixels.begin(), flat.channels[0].pixels.end(), 123.0f);
+        fic::CompressionParams params;
+        params.backend = fic::ComputeBackend::Cpu;
+        const fic::CompressedImage enc = fic::encode(flat, params);
+        check(enc.hasValidShape(), "all-constant image encode valid");
+        const fic::Image dec = fic::decode(enc, 4);
+        check(std::isinf(fic::computePsnr(flat, dec)), "all-constant image PSNR is Inf");
+    }
+
+    // 4. Multi-threaded CPU progress callback is strictly monotonic and ends at totalBlocks.
+    {
+        const fic::Image src = makeSampleImage(64, 64, 1); // 256 blocks
+        fic::CompressionParams params;
+        params.rangeSize = 4;
+        params.domainStep = 4;
+        params.backend = fic::ComputeBackend::Cpu;
+        params.threads = 4;
+
+        int lastDone = 0;
+        int seenTotal = 0;
+        bool strictMonotonic = true;
+        const fic::CompressedImage enc = fic::encode(src, params, [&](int done, int total) {
+            seenTotal = total;
+            if (done <= lastDone) {
+                strictMonotonic = false;
+            }
+            lastDone = done;
+        });
+        check(enc.hasValidShape(), "progress test encode valid");
+        check(strictMonotonic && lastDone == 256 && seenTotal == 256,
+              "CPU monotonicProgress is strictly increasing and ends at totalBlocks");
+    }
+
+    // 5. CPU cancellation flag returns empty CompressedImage.
+    {
+        const fic::Image src = makeSampleImage(32, 32, 1);
+        fic::CompressionParams params;
+        params.backend = fic::ComputeBackend::Cpu;
+        std::atomic<bool> cancel{true};
+        const fic::CompressedImage enc = fic::encode(src, params, nullptr, &cancel);
+        check(enc.empty(), "CPU encode respects pre-set cancelFlag");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -738,6 +825,7 @@ int main() {
     testStatefulDecoder();
     testLegacyV1V2V3AndScaleFallback(tempDir);
     testComputeBackend();
+    testCpuBatchAndSimdEdgeCases();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed.\n";
