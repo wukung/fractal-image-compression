@@ -18,3 +18,4 @@ reconstructed_512.png
 .idea/
 *.user
 .DS_Store
+.aider*
