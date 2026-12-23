@@ -81,6 +81,10 @@ CompactDomainPool buildCompactDomainPool(
     std::size_t maxBytes = std::numeric_limits<std::size_t>::max(),
     std::string* errorOut = nullptr);
 
+// Copies the pool with domain order[i] moved to position i. `order` must be a
+// permutation of the stored domains of an unclassified pool.
+CompactDomainPool reorderCompactPool(const CompactDomainPool& pool, const std::vector<int>& order);
+
 enum class SimdLevel : std::uint8_t { Portable, Avx2Fma };
 
 // Best SIMD level supported by both this build and the running CPU.
@@ -99,6 +103,20 @@ struct RangeMatch {
 bool searchCompactPool(
     const CompactDomainPool& pool,
     const float* centeredRanges,
+    int count,
+    float maxScale,
+    SimdLevel level,
+    const std::atomic<bool>* cancelFlag,
+    std::vector<float>& scratch,
+    RangeMatch* out);
+
+// Same result quality as searchCompactPool for a pool sorted by descending normSq,
+// but stops each range block at the first domain whose contrast, even at maxScale,
+// is too low to beat the best match. Ties may pick another domain. `normSq` holds the range norms.
+bool searchNormSortedPool(
+    const CompactDomainPool& pool,
+    const float* centeredRanges,
+    const float* normSq,
     int count,
     float maxScale,
     SimdLevel level,

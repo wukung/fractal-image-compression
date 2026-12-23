@@ -43,7 +43,7 @@ CLI:
 | Strategy | Quality | Notes |
 | --- | --- | --- |
 | `exhaustive` | Best | Default; also runs on Metal, Accelerate, CUDA, and oneMKL |
-| `norm-pruned` | Same as exhaustive | Skips domains whose contrast is too low to win |
+| `norm-pruned` | Same as exhaustive | Stops once the remaining domains have too little contrast to win |
 | `fisher` | About -0.3 dB | Only compares blocks with the same quadrant brightness order |
 | `fast` | Under -0.1 dB | Like `fisher`, but also tries one near-tie order; `--fast` is a shorthand |
 

@@ -862,14 +862,14 @@ void testDomainSearchStrategies() {
         check(fic::parseSearchStrategyKey(fic::searchStrategyShortKey(s), parsed) && parsed == s,
               "search strategy short key round-trips through parser");
         const auto searcher = fic::createDomainSearcher(s);
-        check(s == fic::SearchStrategy::QuadrantClass
-                  ? searcher == nullptr
-                  : searcher != nullptr && searcher->strategy() == s,
-              "createDomainSearcher returns matching strategy instance");
+        check(searcher != nullptr, "every listed strategy has a searcher");
+        check(fic::searchStrategyKeyList(",").find(fic::searchStrategyShortKey(s)) != std::string::npos,
+              "key list contains every strategy");
     }
     fic::SearchStrategy dummy = fic::SearchStrategy::Exhaustive;
     check(!fic::parseSearchStrategyKey("unknown-strategy", dummy),
           "invalid search strategy key is rejected");
+    check(!fic::parseSearchStrategyKey("", dummy), "empty search strategy key is rejected");
     check(!fic::parseSearchStrategyKey("fish", dummy),
           "prefix search strategy key is rejected");
     check(fic::parseSearchStrategyKey("FISHER24", dummy) && dummy == fic::SearchStrategy::FisherClass,
@@ -877,223 +877,136 @@ void testDomainSearchStrategies() {
     check(fic::parseSearchStrategyKey("Pruned", dummy) && dummy == fic::SearchStrategy::NormPruned,
           "mixed-case alias Pruned parses to NormPruned");
 
-    // 2. Direct per-query exactness: NormPrunedSearcher must match ExhaustiveSearcher's
-    // optimal L2 error on every query (independent of tie-breaking order).
+    // 2. Searchers called directly, on a plane whose contrast varies a lot so that
+    // norm pruning can stop early.
     {
-        fic::DomainPool pool;
-        pool.blockSize = 4;
-        pool.blockLen = 16;
-        pool.entryCount = 64;
-        pool.domainX.resize(pool.entryCount);
-        pool.domainY.resize(pool.entryCount);
-        pool.symmetry.resize(pool.entryCount);
-        pool.means.resize(pool.entryCount, 0.0f);
-        pool.normSq.resize(pool.entryCount, 0.0f);
-        pool.centeredPixels.resize(static_cast<std::size_t>(pool.entryCount) * pool.blockLen);
-
+        constexpr int kSize = 96;
+        constexpr int kR = 4;
+        constexpr int kLen = kR * kR;
         std::mt19937 rng(42);
-        std::uniform_real_distribution<float> dist(-120.0f, 120.0f);
-        for (int e = 0; e < pool.entryCount; ++e) {
-            float* dst = pool.centeredPixels.data() + static_cast<std::size_t>(e) * pool.blockLen;
-            float mean = 0.0f;
-            for (int i = 0; i < pool.blockLen; ++i) {
-                dst[i] = dist(rng);
-                mean += dst[i];
-            }
-            mean /= static_cast<float>(pool.blockLen);
-            float nSq = 0.0f;
-            for (int i = 0; i < pool.blockLen; ++i) {
-                dst[i] -= mean;
-                nSq += dst[i] * dst[i];
-            }
-            pool.normSq[e] = nSq;
-        }
-
-        auto exhaustive = fic::createDomainSearcher(fic::SearchStrategy::Exhaustive);
-        auto normPruned = fic::createDomainSearcher(fic::SearchStrategy::NormPruned);
-        exhaustive->prepare(pool);
-        normPruned->prepare(pool);
-
-        bool allExact = true;
-        for (int q = 0; q < 32; ++q) {
-            float rBuf[16];
-            float mean = 0.0f;
-            for (int i = 0; i < 16; ++i) {
-                rBuf[i] = dist(rng);
-                mean += rBuf[i];
-            }
-            mean /= 16.0f;
-            float rNormSq = 0.0f;
-            for (int i = 0; i < 16; ++i) {
-                rBuf[i] -= mean;
-                rNormSq += rBuf[i] * rBuf[i];
-            }
-
-            fic::SearchQuery query;
-            query.rCentered = rBuf;
-            query.rNormSq = rNormSq;
-            query.maxScale = 0.99f;
-
-            const fic::SearchMatch mEx = exhaustive->search(pool, query);
-            const fic::SearchMatch mNp = normPruned->search(pool, query);
-            if (std::fabs(mEx.error - mNp.error) > 1e-3f || mEx.domainIndex != mNp.domainIndex) {
-                allExact = false;
-                break;
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        fic::GrayImage plane;
+        plane.width = kSize;
+        plane.height = kSize;
+        plane.pixels.resize(static_cast<std::size_t>(kSize) * kSize);
+        const float contrasts[4] = {120.0f, 30.0f, 3.0f, 0.3f};
+        for (int y = 0; y < kSize; ++y) {
+            for (int x = 0; x < kSize; ++x) {
+                plane.at(x, y) = 128.0f + contrasts[(x / 24 + y / 24) % 4] * dist(rng);
             }
         }
-        check(allExact, "NormPrunedSearcher matches ExhaustiveSearcher exactly on random queries");
 
-        // Multi-scale norms spanning several orders of magnitude to exercise early-exit break.
-        fic::DomainPool widePool = pool;
-        for (int e = 0; e < widePool.entryCount; ++e) {
-            const float factor = (e % 4 == 0) ? 10.0f : (e % 4 == 1 ? 1.0f : (e % 4 == 2 ? 0.05f : 0.005f));
-            float* dst = widePool.centeredPixels.data() + static_cast<std::size_t>(e) * widePool.blockLen;
-            float nSq = 0.0f;
-            for (int i = 0; i < widePool.blockLen; ++i) {
-                dst[i] *= factor;
-                nSq += dst[i] * dst[i];
-            }
-            widePool.normSq[e] = nSq;
+        constexpr int kCount = 64;
+        std::vector<float> ranges(static_cast<std::size_t>(kCount) * kLen);
+        std::vector<float> norms(kCount);
+        for (int q = 0; q < kCount; ++q) {
+            norms[q] = fic::detail::extractCenteredRangeBlock(
+                plane, q % 24 * kR, q / 24 * 7 * kR, kR, ranges.data() + static_cast<std::size_t>(q) * kLen).normSq;
         }
-        exhaustive->prepare(widePool);
-        normPruned->prepare(widePool);
-        bool wideExact = true;
-        for (int q = 0; q < 16; ++q) {
-            float rBuf[16];
-            float mean = 0.0f;
-            for (int i = 0; i < 16; ++i) {
-                rBuf[i] = dist(rng) * 5.0f;
-                mean += rBuf[i];
-            }
-            mean /= 16.0f;
-            float rNormSq = 0.0f;
-            for (int i = 0; i < 16; ++i) {
-                rBuf[i] -= mean;
-                rNormSq += rBuf[i] * rBuf[i];
-            }
-            fic::SearchQuery wq{rBuf, rNormSq, 0.99f, nullptr};
-            const fic::SearchMatch mEx = exhaustive->search(widePool, wq);
-            const fic::SearchMatch mNp = normPruned->search(widePool, wq);
-            if (std::fabs(mEx.error - mNp.error) > 1e-2f || mEx.domainIndex != mNp.domainIndex) {
-                wideExact = false;
-                break;
-            }
-        }
-        check(wideExact, "NormPrunedSearcher matches ExhaustiveSearcher on multi-scale norms");
 
-        // Edge cases: flat domains, tied norms (deterministic lowest-index wins), and maxScale=0.
-        fic::DomainPool tiePool;
-        tiePool.blockSize = 2;
-        tiePool.blockLen = 4;
-        tiePool.entryCount = 4;
-        tiePool.domainX.resize(4);
-        tiePool.domainY.resize(4);
-        tiePool.symmetry.resize(4);
-        tiePool.means.resize(4, 0.0f);
-        tiePool.normSq = {0.0f, 4.0f, 4.0f, 4.0f};
-        tiePool.centeredPixels = {
-            0.0f, 0.0f, 0.0f, 0.0f,     // e=0: flat (skipped)
-            1.0f, -1.0f, 1.0f, -1.0f,   // e=1: tied exact match (lowest index)
-            1.0f, -1.0f, 1.0f, -1.0f,   // e=2: duplicate of e=1
-            -1.0f, 1.0f, -1.0f, 1.0f,   // e=3: negated match (also ties in error with e=1, e=2)
+        std::vector<fic::detail::RangeMatch> best(kCount);
+        for (const float maxScale : {0.99f, 0.3f, 0.0f}) {
+            for (fic::SearchStrategy s : strategies) {
+                const auto searcher = fic::createDomainSearcher(s);
+                std::string err;
+                check(searcher->prepare({plane, kR, 1, std::size_t{1} << 30, nullptr}, &err) && err.empty(),
+                      "searcher prepares");
+                std::vector<float> scratch;
+                std::vector<fic::detail::RangeMatch> out(kCount);
+                fic::RangeBatch batch{ranges.data(), norms.data(), kCount, maxScale, nullptr};
+                check(searcher->search(batch, scratch, out.data()), "searcher completes");
+                if (s == fic::SearchStrategy::Exhaustive) {
+                    best = out;
+                }
+
+                bool consistent = true;
+                bool exact = true;
+                std::vector<float> dom(kLen);
+                for (int q = 0; q < kCount; ++q) {
+                    const fic::detail::RangeMatch& m = out[q];
+                    const float tol = 1e-4f * norms[q] + 1e-3f;
+                    exact = exact && std::fabs(m.score - best[q].score) <= tol;
+                    consistent = consistent && m.score >= best[q].score - tol && std::fabs(m.scale) <= maxScale;
+                    if (m.domainIndex < 0) {
+                        consistent = consistent && m.score == 0.0f;
+                        continue;
+                    }
+                    // The reported domain, symmetry, and scale must give the reported score.
+                    const auto& pool = searcher->pool();
+                    fic::detail::downsampleDomain(
+                        plane, pool.domainX[m.domainIndex], pool.domainY[m.domainIndex], kR, dom.data());
+                    fic::detail::centerBlock(dom.data(), kLen);
+                    double err2 = 0.0;
+                    for (int i = 0; i < kLen; ++i) {
+                        int ox = 0;
+                        int oy = 0;
+                        fic::detail::applySymmetry(m.symmetry, i % kR, i / kR, kR, ox, oy);
+                        const double d = ranges[static_cast<std::size_t>(q) * kLen + oy * kR + ox] - m.scale * dom[i];
+                        err2 += d * d;
+                    }
+                    consistent = consistent && std::fabs(err2 - norms[q] - m.score) <= tol;
+                }
+                check(consistent, "search result is reproducible and never better than exhaustive");
+                if (s == fic::SearchStrategy::NormPruned) {
+                    check(exact, "norm-pruned search is exact");
+                }
+
+                const std::atomic<bool> cancelled{true};
+                batch.cancelFlag = &cancelled;
+                check(!searcher->search(batch, scratch, out.data()), "searcher honors cancelFlag");
+                check(!fic::createDomainSearcher(s)->prepare({plane, kR, 1, std::size_t{1} << 30, &cancelled}),
+                      "searcher preparation honors cancelFlag");
+                check(!fic::createDomainSearcher(s)->prepare({plane, kR, 1, 1024, nullptr}, &err) && !err.empty(),
+                      "searcher reports an exceeded memory budget");
+            }
+        }
+
+        // Sorting must keep the domains and move their data together.
+        const auto pool = fic::detail::buildCompactDomainPool(plane, kR, 3);
+        std::vector<int> order(pool.domainCount);
+        for (int i = 0; i < pool.domainCount; ++i) {
+            order[i] = i;
+        }
+        std::shuffle(order.begin(), order.end(), rng);
+        const auto shuffled = fic::detail::reorderCompactPool(pool, order);
+        const auto pixel = [](const fic::detail::CompactDomainPool& p, int slot, int k) {
+            constexpr int kLanes = fic::detail::kPanelLanes;
+            return p.pixels[static_cast<std::size_t>(slot / kLanes) * kLanes * kLen + k * kLanes + slot % kLanes];
         };
-        exhaustive->prepare(tiePool);
-        normPruned->prepare(tiePool);
-
-        const float queryVec[4] = {1.0f, -1.0f, 1.0f, -1.0f};
-        fic::SearchQuery tieQuery;
-        tieQuery.rCentered = queryVec;
-        tieQuery.rNormSq = 4.0f;
-        tieQuery.maxScale = 0.99f;
-        const fic::SearchMatch mTieEx = exhaustive->search(tiePool, tieQuery);
-        const fic::SearchMatch mTieNp = normPruned->search(tiePool, tieQuery);
-        check(mTieEx.domainIndex == 1 && mTieNp.domainIndex == 1,
-              "NormPrunedSearcher breaks ties deterministically by lowest domain index");
-
-        // Fisher negative-scale check: place a poor decoy in the query's positive-order
-        // bucket (class 23) so fallback is NOT triggered; only searching the reversed
-        // bucket (class 0) can find entry 0.
-        auto fisher = fic::createDomainSearcher(fic::SearchStrategy::FisherClass);
-        fic::DomainPool negPool;
-        negPool.blockSize = 2;
-        negPool.blockLen = 4;
-        negPool.entryCount = 2;
-        negPool.domainX = {0, 2};
-        negPool.domainY = {0, 0};
-        negPool.symmetry = {0, 0};
-        negPool.means = {0.0f, 0.0f};
-        // e=0: {-3,-1,1,3} -> normSq=20, ascending order [0,1,2,3] (class 0)
-        // e=1: {0.2,0.1,-0.1,-0.2} -> normSq=0.1, descending order [3,2,1,0] (class 23, decoy)
-        negPool.normSq = {20.0f, 0.1f};
-        negPool.centeredPixels = {
-            -3.0f, -1.0f, 1.0f, 3.0f,
-            0.2f, 0.1f, -0.1f, -0.2f,
-        };
-        fisher->prepare(negPool);
-        const float posQuery[4] = {3.0f, 1.0f, -1.0f, -3.0f}; // class 23, reversed class 0
-        fic::SearchQuery negQuery;
-        negQuery.rCentered = posQuery;
-        negQuery.rNormSq = 20.0f;
-        negQuery.maxScale = 0.99f;
-        const fic::SearchMatch mFisherNeg = fisher->search(negPool, negQuery);
-        check(mFisherNeg.domainIndex == 0 && mFisherNeg.scale < 0.0f,
-              "FisherClassSearcher searches reversed bucket for negative scale without fallback");
-
-        // Cross-bucket tie-break check for Fisher: e=1 is in the query's positive bucket
-        // (scanned first), e=0 is in the reversed bucket (scanned second) with identical error.
-        // The deterministic lowest-index tie-break must pick e=0.
-        fic::DomainPool fisherTiePool;
-        fisherTiePool.blockSize = 2;
-        fisherTiePool.blockLen = 4;
-        fisherTiePool.entryCount = 2;
-        fisherTiePool.domainX = {0, 2};
-        fisherTiePool.domainY = {0, 0};
-        fisherTiePool.symmetry = {0, 0};
-        fisherTiePool.means = {0.0f, 0.0f};
-        fisherTiePool.normSq = {20.0f, 20.0f};
-        fisherTiePool.centeredPixels = {
-            -3.0f, -1.0f, 1.0f, 3.0f, // e=0: reversed class (scanned second)
-            3.0f, 1.0f, -1.0f, -3.0f, // e=1: positive class (scanned first)
-        };
-        fisher->prepare(fisherTiePool);
-        const fic::SearchMatch mFisherTie = fisher->search(fisherTiePool, negQuery);
-        check(mFisherTie.domainIndex == 0,
-              "FisherClassSearcher breaks cross-bucket ties by lowest domain index");
-
-        // Direct cancellation check on a pool > 1024 entries.
-        fic::DomainPool largeCancelPool;
-        largeCancelPool.blockSize = 2;
-        largeCancelPool.blockLen = 4;
-        largeCancelPool.entryCount = 2048;
-        largeCancelPool.domainX.resize(2048);
-        largeCancelPool.domainY.resize(2048);
-        largeCancelPool.symmetry.resize(2048);
-        largeCancelPool.means.resize(2048, 0.0f);
-        largeCancelPool.normSq.resize(2048, 20.0f);
-        largeCancelPool.centeredPixels.resize(2048 * 4);
-        for (int e = 0; e < 2048; ++e) {
-            largeCancelPool.centeredPixels[e * 4 + 0] = 3.0f;
-            largeCancelPool.centeredPixels[e * 4 + 1] = 1.0f;
-            largeCancelPool.centeredPixels[e * 4 + 2] = -1.0f;
-            largeCancelPool.centeredPixels[e * 4 + 3] = -3.0f;
+        bool moved = true;
+        for (int to = 0; to < pool.domainCount; ++to) {
+            const int from = order[to];
+            moved = moved && shuffled.domainX[to] == pool.domainX[from] && shuffled.domainY[to] == pool.domainY[from]
+                && shuffled.means[to] == pool.means[from] && shuffled.normSq[to] == pool.normSq[from]
+                && shuffled.invNormSq[to] == pool.invNormSq[from];
+            for (int k = 0; k < kLen; ++k) {
+                moved = moved && pixel(shuffled, to, k) == pixel(pool, from, k);
+            }
         }
-        std::atomic<bool> cancelNow{true};
-        fic::SearchQuery cancelQuery{posQuery, 20.0f, 0.99f, &cancelNow};
-        normPruned->prepare(largeCancelPool);
-        fisher->prepare(largeCancelPool);
-        exhaustive->prepare(largeCancelPool);
-        check(normPruned->search(largeCancelPool, cancelQuery).domainIndex == -1
-              && fisher->search(largeCancelPool, cancelQuery).domainIndex == -1
-              && exhaustive->search(largeCancelPool, cancelQuery).domainIndex == -1,
-              "all searchers honor cancelFlag cleanly on >1024-entry pool");
+        check(moved, "reorderCompactPool moves every field of a domain together");
 
-        // maxScale = 0 edge case.
-        normPruned->prepare(tiePool);
-        tieQuery.maxScale = 0.0f;
-        const fic::SearchMatch mZeroScale = normPruned->search(tiePool, tieQuery);
-        check(mZeroScale.domainIndex == 1 && mZeroScale.scale == 0.0f
-              && std::fabs(mZeroScale.error - 4.0f) < 1e-4f,
-              "NormPrunedSearcher handles maxScale=0 cleanly");
+        // Give the flattest domains pixels that would win if they were ever compared.
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return pool.normSq[a] > pool.normSq[b]; });
+        auto sorted = fic::detail::reorderCompactPool(pool, order);
+        const int loudest = static_cast<int>(std::max_element(norms.begin(), norms.end()) - norms.begin());
+        const float* range = ranges.data() + static_cast<std::size_t>(loudest) * kLen;
+        std::vector<float> scratch;
+        fic::detail::RangeMatch before;
+        fic::detail::RangeMatch after;
+        const auto level = fic::detail::detectSimdLevel();
+        fic::detail::searchNormSortedPool(
+            sorted, range, &norms[loudest], 1, 0.99f, level, nullptr, scratch, &before);
+        for (std::size_t panel = static_cast<std::size_t>(sorted.panelCount) - 4; panel < static_cast<std::size_t>(sorted.panelCount); ++panel) {
+            for (int k = 0; k < kLen; ++k) {
+                sorted.pixels[(panel * kLen + k) * fic::detail::kPanelLanes] = 1000.0f * range[k];
+            }
+        }
+        fic::detail::searchNormSortedPool(
+            sorted, range, &norms[loudest], 1, 0.99f, level, nullptr, scratch, &after);
+        check(before.domainIndex >= 0 && after.domainIndex == before.domainIndex,
+              "norm-sorted search stops before domains that are too flat");
+        fic::detail::searchCompactPool(sorted, range, 1, 0.99f, level, nullptr, scratch, &after);
+        check(after.domainIndex != before.domainIndex, "the planted domains would win an exhaustive search");
     }
 
     // 3. End-to-end encode/decode checks across all registered strategies.

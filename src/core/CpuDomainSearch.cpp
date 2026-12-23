@@ -3,6 +3,7 @@
 #include "core/BlockOps.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <utility>
 
@@ -287,6 +288,26 @@ QuadrantOrder rankQuadrants(const float* block, int r, std::array<float, 4>& sum
     return order;
 }
 
+// Resets `out` and writes all 8 orientations of each range block to `scratch`,
+// giving 8 consecutive rows per range.
+std::vector<SearchRow> orientRanges(
+    const CompactDomainPool& pool, const float* centeredRanges, int count,
+    std::vector<float>& scratch, RangeMatch* out) {
+    const std::size_t blockLen = static_cast<std::size_t>(pool.blockLen);
+    scratch.resize(static_cast<std::size_t>(count) * kSymmetries * blockLen);
+    std::vector<SearchRow> rows;
+    rows.reserve(static_cast<std::size_t>(count) * kSymmetries);
+    for (int i = 0; i < count; ++i) {
+        out[i] = RangeMatch{};
+        for (int sym = 0; sym < kSymmetries; ++sym) {
+            float* row = scratch.data() + rows.size() * blockLen;
+            orientRange(centeredRanges + static_cast<std::size_t>(i) * blockLen, sym, pool.blockSize, row);
+            rows.push_back({row, &out[i], static_cast<std::uint8_t>(sym)});
+        }
+    }
+    return rows;
+}
+
 void padRows(std::vector<SearchRow>& rows, const float* zeroRow, RangeMatch* unused) {
     while (rows.size() % kRowGroup != 0) {
         rows.push_back({zeroRow, unused, 0});
@@ -463,22 +484,70 @@ bool searchCompactPool(
     std::vector<float>& scratch,
     RangeMatch* out) {
 
-    const std::size_t blockLen = static_cast<std::size_t>(pool.blockLen);
-    scratch.resize(static_cast<std::size_t>(count) * kSymmetries * blockLen);
-    std::vector<SearchRow> rows;
-    rows.reserve(static_cast<std::size_t>(count) * kSymmetries);
-    for (int i = 0; i < count; ++i) {
-        out[i] = RangeMatch{};
-        for (int sym = 0; sym < kSymmetries; ++sym) {
-            float* row = scratch.data() + rows.size() * blockLen;
-            orientRange(centeredRanges + static_cast<std::size_t>(i) * blockLen, sym, pool.blockSize, row);
-            rows.push_back({row, &out[i], static_cast<std::uint8_t>(sym)});
-        }
-    }
+    const std::vector<SearchRow> rows = orientRanges(pool, centeredRanges, count, scratch, out);
     if (!searchPanels(pool, 0, pool.panelCount, rows, maxScale, selectKernel(level), cancelFlag)) {
         return false;
     }
     resolveSymmetries(pool, out, count);
+    return true;
+}
+
+CompactDomainPool reorderCompactPool(const CompactDomainPool& pool, const std::vector<int>& order) {
+    CompactDomainPool sorted = pool;
+    const std::size_t blockLen = static_cast<std::size_t>(pool.blockLen);
+    const auto firstPixel = [&](std::size_t slot) {
+        return slot / kPanelLanes * kPanelLanes * blockLen + slot % kPanelLanes;
+    };
+    for (std::size_t to = 0; to < order.size(); ++to) {
+        const std::size_t from = static_cast<std::size_t>(order[to]);
+        const float* src = pool.pixels.data() + firstPixel(from);
+        float* dst = sorted.pixels.data() + firstPixel(to);
+        for (std::size_t k = 0; k < blockLen; ++k) {
+            dst[k * kPanelLanes] = src[k * kPanelLanes];
+        }
+        sorted.normSq[to] = pool.normSq[from];
+        sorted.invNormSq[to] = pool.invNormSq[from];
+        sorted.means[to] = pool.means[from];
+        sorted.domainX[to] = pool.domainX[from];
+        sorted.domainY[to] = pool.domainY[from];
+    }
+    return sorted;
+}
+
+bool searchNormSortedPool(
+    const CompactDomainPool& pool,
+    const float* centeredRanges,
+    const float* normSq,
+    int count,
+    float maxScale,
+    SimdLevel level,
+    const std::atomic<bool>* cancelFlag,
+    std::vector<float>& scratch,
+    RangeMatch* out) {
+
+    std::vector<SearchRow> rows = orientRanges(pool, centeredRanges, count, scratch, out);
+    const PanelKernel kernel = selectKernel(level);
+    constexpr int kPanelsPerCheck = 8;
+    for (int panel = 0; panel < pool.panelCount; panel += kPanelsPerCheck) {
+        // The first lane has the highest norm of all remaining domains. A domain of
+        // norm d leaves at least (|r| - maxScale * d)^2 when maxScale * d < |r|.
+        const float reach = maxScale * std::sqrt(pool.normSq[static_cast<std::size_t>(panel) * kPanelLanes]);
+        const auto finished = [&](const SearchRow& row) {
+            const float rangeNormSq = normSq[row.best - out];
+            const float gap = std::sqrt(rangeNormSq) - reach;
+            const float tolerance = 1e-5f * (rangeNormSq + 1.0f);
+            return gap > 0.0f && gap * gap - rangeNormSq > row.best->score + tolerance;
+        };
+        // All 8 rows of a range share `best`, so whole row groups are removed.
+        rows.erase(std::remove_if(rows.begin(), rows.end(), finished), rows.end());
+        if (rows.empty()) {
+            return true;
+        }
+        const int panelEnd = std::min(panel + kPanelsPerCheck, pool.panelCount);
+        if (!searchPanels(pool, panel, panelEnd, rows, maxScale, kernel, cancelFlag)) {
+            return false;
+        }
+    }
     return true;
 }
 
