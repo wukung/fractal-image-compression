@@ -23,9 +23,16 @@ add_library(fic_core STATIC
     src/core/Codec.h
     src/core/ComputeBackend.cpp
     src/core/ComputeBackend.h
+    src/core/DomainPool.cpp
+    src/core/DomainPool.h
     src/core/DomainSearch.cpp
     src/core/DomainSearch.h
     src/core/Types.h
+    src/core/backends/BlasBackend.cpp
+    src/core/backends/BlasBackend.h
+    src/core/backends/CpuBackend.cpp
+    src/core/backends/CpuBackend.h
+    src/core/backends/NativeBlasBackends.h
 )
 
 target_include_directories(fic_core
@@ -46,8 +53,8 @@ if(APPLE AND FIC_ENABLE_METAL)
     if(METAL_FRAMEWORK AND FOUNDATION_FRAMEWORK)
         message(STATUS "FIC backend enabled: Apple Metal (${METAL_FRAMEWORK})")
         set(FIC_METAL_ENABLED ON)
-        target_sources(fic_core PRIVATE src/core/ComputeBackendMetal.mm)
-        set_source_files_properties(src/core/ComputeBackendMetal.mm PROPERTIES
+        target_sources(fic_core PRIVATE src/core/backends/MetalBackend.mm)
+        set_source_files_properties(src/core/backends/MetalBackend.mm PROPERTIES
             COMPILE_OPTIONS "-fobjc-arc"
         )
         target_compile_definitions(fic_core PRIVATE FIC_HAVE_METAL=1)
@@ -61,6 +68,7 @@ if(APPLE AND FIC_ENABLE_ACCELERATE)
     if(ACCELERATE_FRAMEWORK)
         message(STATUS "FIC backend enabled: Apple Accelerate (${ACCELERATE_FRAMEWORK})")
         set(FIC_ACCELERATE_ENABLED ON)
+        target_sources(fic_core PRIVATE src/core/backends/AccelerateBackend.cpp)
         target_compile_definitions(fic_core PRIVATE FIC_HAVE_ACCELERATE=1)
         target_link_libraries(fic_core PRIVATE ${ACCELERATE_FRAMEWORK})
     endif()
@@ -78,19 +86,21 @@ if(FIC_ENABLE_CUDA)
                 CUDA_STANDARD 17
                 CUDA_STANDARD_REQUIRED ON
             )
-            target_sources(fic_core PRIVATE src/core/ComputeBackendCuda.cu)
+            target_sources(fic_core PRIVATE src/core/backends/CudaBackend.cu)
             target_compile_definitions(fic_core PRIVATE FIC_HAVE_CUDA=1)
             target_link_libraries(fic_core PRIVATE CUDA::cudart CUDA::cublas)
         endif()
     endif()
 endif()
 
-# Avoid including both <Accelerate/Accelerate.h> and <mkl.h> in the same TU
-# because both declare overlapping CBLAS symbols.
+# Each BLAS backend lives in its own translation unit, so Accelerate and oneMKL
+# no longer have header conflicts. Skip MKL on Apple only when Accelerate is
+# already enabled to avoid ambiguous CBLAS link order.
 if(FIC_ENABLE_MKL AND NOT FIC_ACCELERATE_ENABLED)
     find_package(MKL CONFIG QUIET)
     if(MKL_FOUND)
         message(STATUS "FIC backend enabled: Intel oneMKL")
+        target_sources(fic_core PRIVATE src/core/backends/OneMklBackend.cpp)
         target_compile_definitions(fic_core PRIVATE FIC_HAVE_MKL=1)
         target_link_libraries(fic_core PRIVATE MKL::MKL)
     endif()

@@ -1,4 +1,5 @@
 #include "core/ComputeBackend.h"
+#include "core/backends/NativeBlasBackends.h"
 
 #include <algorithm>
 #include <array>
@@ -18,14 +19,6 @@
 #else
 #include <cpuid.h>
 #endif
-#endif
-
-#if defined(FIC_HAVE_ACCELERATE) && defined(__APPLE__)
-#include <Accelerate/Accelerate.h>
-#endif
-
-#if defined(FIC_HAVE_MKL)
-#include <mkl.h>
 #endif
 
 namespace fic {
@@ -447,29 +440,7 @@ bool matMulNT(
     switch (resolved) {
     case ComputeBackend::AppleAccelerate: {
 #if defined(FIC_HAVE_ACCELERATE) && defined(__APPLE__)
-#if defined(__clang__)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-#endif
-        cblas_sgemm(
-            CblasRowMajor,
-            CblasNoTrans,
-            CblasTrans,
-            M,
-            N,
-            K,
-            1.0f,
-            A,
-            K,
-            B,
-            K,
-            0.0f,
-            C,
-            N);
-#if defined(__clang__)
-#pragma clang diagnostic pop
-#endif
-        return true;
+        return detail::accelerateMatMulNT(M, N, K, A, B, C, errorOut);
 #else
         if (errorOut) {
             *errorOut = "Apple Accelerate backend is not compiled in.";
@@ -480,22 +451,7 @@ bool matMulNT(
 
     case ComputeBackend::IntelOneMkl: {
 #if defined(FIC_HAVE_MKL)
-        cblas_sgemm(
-            CblasRowMajor,
-            CblasNoTrans,
-            CblasTrans,
-            M,
-            N,
-            K,
-            1.0f,
-            A,
-            K,
-            B,
-            K,
-            0.0f,
-            C,
-            N);
-        return true;
+        return detail::oneMklMatMulNT(M, N, K, A, B, C, errorOut);
 #else
         if (errorOut) {
             *errorOut = "Intel oneMKL backend is not compiled in.";

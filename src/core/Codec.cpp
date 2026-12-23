@@ -1,6 +1,9 @@
 #include "core/Codec.h"
 #include "core/ComputeBackend.h"
+#include "core/DomainPool.h"
 #include "core/DomainSearch.h"
+#include "core/backends/BlasBackend.h"
+#include "core/backends/CpuBackend.h"
 
 #include <algorithm>
 #include <atomic>
@@ -9,20 +12,15 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
-#include <mutex>
 #include <optional>
-#include <thread>
 #include <vector>
-
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
-#define FIC_X86_RUNTIME_AVX2 1
-#include <immintrin.h>
-#else
-#define FIC_X86_RUNTIME_AVX2 0
-#endif
 
 namespace fic {
 namespace {
+
+using detail::applySymmetry;
+using detail::downsampleDomain;
+using detail::kVarianceEpsilon;
 
 constexpr char kMagic[4] = {'F', 'I', 'C', '1'};
 constexpr std::uint32_t kFormatVersionV1 = 1;
@@ -201,160 +199,6 @@ bool canEncodeAsV4(const CompressedImage& data) noexcept {
     return true;
 }
 
-// Maps source pixel (x, y) in an n x n block under D4 symmetry index [0..7].
-void applySymmetry(int sym, int x, int y, int n, int& ox, int& oy) noexcept {
-    const int last = n - 1;
-    switch (sym & 7) {
-    case 0: ox = x;        oy = y;        break; // Identity
-    case 1: ox = last - y; oy = x;        break; // Rotate 90 CW
-    case 2: ox = last - x; oy = last - y; break; // Rotate 180
-    case 3: ox = y;        oy = last - x; break; // Rotate 270 CW
-    case 4: ox = last - x; oy = y;        break; // Flip horizontal
-    case 5: ox = x;        oy = last - y; break; // Flip vertical
-    case 6: ox = y;        oy = x;        break; // Transpose
-    case 7: ox = last - y; oy = last - x; break; // Anti-transpose
-    }
-}
-
-// Downsamples a (2r) x (2r) domain window into an r x r block via 2x2 averaging.
-void downsampleDomain(const GrayImage& img, int dx, int dy, int r, float* dst) noexcept {
-    for (int y = 0; y < r; ++y) {
-        const int sy = dy + y * 2;
-        for (int x = 0; x < r; ++x) {
-            const int sx = dx + x * 2;
-            const float avg = 0.25f * (
-                img.at(sx, sy) +
-                img.at(sx + 1, sy) +
-                img.at(sx, sy + 1) +
-                img.at(sx + 1, sy + 1));
-            dst[y * r + x] = avg;
-        }
-    }
-}
-
-// Precomputed 1D domain pool builder (shared DomainPool definition lives in core/DomainSearch.h).
-DomainPool buildDomainPool(const GrayImage& img, int r, int step) {
-    const int d = r * 2;
-    const int maxX = img.width - d;
-    const int maxY = img.height - d;
-
-    DomainPool pool;
-    pool.blockSize = r;
-    pool.blockLen = r * r;
-
-    if (maxX < 0 || maxY < 0 || step <= 0) {
-        return pool;
-    }
-
-    const int uint16Max = static_cast<int>(std::numeric_limits<std::uint16_t>::max());
-    if (maxX > uint16Max || maxY > uint16Max) {
-        return pool;
-    }
-
-    const std::size_t countX = static_cast<std::size_t>(maxX / step) + 1;
-    const std::size_t countY = static_cast<std::size_t>(maxY / step) + 1;
-    const std::size_t maxEntries = static_cast<std::size_t>(std::numeric_limits<int>::max());
-    if (countX > maxEntries / 8 || countY > (maxEntries / 8) / countX) {
-        return pool;
-    }
-    const std::size_t totalEntries = countX * countY * 8;
-
-    pool.entryCount = static_cast<int>(totalEntries);
-    pool.domainX.resize(totalEntries);
-    pool.domainY.resize(totalEntries);
-    pool.symmetry.resize(totalEntries);
-    pool.means.resize(totalEntries);
-    pool.normSq.resize(totalEntries);
-    pool.centeredPixels.resize(totalEntries * static_cast<std::size_t>(pool.blockLen));
-
-    std::vector<float> raw(pool.blockLen);
-    std::vector<float> centered(pool.blockLen);
-
-    int idx = 0;
-    for (int dy = 0; dy <= maxY; dy += step) {
-        for (int dx = 0; dx <= maxX; dx += step) {
-            downsampleDomain(img, dx, dy, r, raw.data());
-
-            float sum = 0.0f;
-            for (int i = 0; i < pool.blockLen; ++i) {
-                sum += raw[i];
-            }
-            const float mean = sum / static_cast<float>(pool.blockLen);
-
-            float nSq = 0.0f;
-            for (int i = 0; i < pool.blockLen; ++i) {
-                const float v = raw[i] - mean;
-                centered[i] = v;
-                nSq += v * v;
-            }
-
-            for (int sym = 0; sym < 8; ++sym) {
-                pool.domainX[idx] = static_cast<std::uint16_t>(dx);
-                pool.domainY[idx] = static_cast<std::uint16_t>(dy);
-                pool.symmetry[idx] = static_cast<std::uint8_t>(sym);
-                pool.means[idx] = mean;
-                pool.normSq[idx] = nSq;
-
-                float* dst = pool.centeredPixels.data() + static_cast<std::size_t>(idx) * pool.blockLen;
-                for (int y = 0; y < r; ++y) {
-                    for (int x = 0; x < r; ++x) {
-                        int ox = 0;
-                        int oy = 0;
-                        applySymmetry(sym, x, y, r, ox, oy);
-                        dst[oy * r + ox] = centered[y * r + x];
-                    }
-                }
-                ++idx;
-            }
-        }
-    }
-
-    return pool;
-}
-
-#if FIC_X86_RUNTIME_AVX2
-bool cpuSupportsAvx2Fma() noexcept;
-int searchBestDomainAvx2(
-    const DomainPool& pool,
-    const float* rCentered,
-    int blockLen,
-    float rNormSq,
-    float maxScale,
-    const std::atomic<bool>* cancelFlag,
-    float& bestErrorOut,
-    float& bestScaleOut) noexcept;
-void searchBestDomainBatch4Avx2(
-    const DomainPool& pool,
-    const float* r0,
-    const float* r1,
-    const float* r2,
-    const float* r3,
-    int blockLen,
-    const float rNormSq[4],
-    float maxScale,
-    const std::atomic<bool>* cancelFlag,
-    int bestIdxOut[4],
-    float bestErrorOut[4],
-    float bestScaleOut[4]) noexcept;
-#endif
-
-inline void updateBestCandidate(
-    int e,
-    float dot,
-    float dNormSq,
-    float scale,
-    float rNormSq,
-    int& bestIdx,
-    float& bestError,
-    float& bestScale) noexcept {
-    const float err = rNormSq - 2.0f * scale * dot + scale * scale * dNormSq;
-    if (err < bestError) {
-        bestError = err;
-        bestScale = scale;
-        bestIdx = e;
-    }
-}
-
 std::vector<BlockTransform> encodePlane(
     const GrayImage& input,
     const CompressionParams& params,
@@ -374,23 +218,11 @@ std::vector<BlockTransform> encodePlane(
         ? ComputeBackend::Cpu
         : resolveBackend(params.backend);
 
-    // Wrap onProgress with a mutex so concurrent workers invoke it serially
-    // and strictly monotonically.
-    std::mutex progressMutex;
-    int maxReportedDone = 0;
-    ProgressCallback monotonicProgress;
-    if (onProgress) {
-        monotonicProgress = [onProgress, &progressMutex, &maxReportedDone](int done, int total) {
-            std::lock_guard<std::mutex> lock(progressMutex);
-            if (done > maxReportedDone) {
-                maxReportedDone = done;
-                onProgress(done, total);
-            }
-        };
-    }
+    // Wrap onProgress so any fallback from an accelerated backend never emits
+    // non-monotonic or out-of-order progress counts.
+    const ProgressCallback monotonicProgress = detail::makeMonotonicProgress(onProgress);
 
-    // Fused Apple Metal GPU path: builds the compact 1x FP16 domain pool on GPU
-    // and fuses dot-product + 8x D4 symmetry + arg-min search (no dotMatrix).
+    // 1. Fused Apple Metal GPU path (skips host DomainPool and dotMatrix completely).
     if (activeBackend == ComputeBackend::AppleMetal && input.width >= r * 2 && input.height >= r * 2) {
         std::vector<BlockTransform> metalTransforms;
         std::string metalErr;
@@ -418,11 +250,11 @@ std::vector<BlockTransform> encodePlane(
         std::cerr << ".\n";
     }
 
-    const DomainPool pool = buildDomainPool(input, r, step);
+    // 2. Shared 1D DomainPool for BLAS/GEMM and portable CPU backends.
+    const detail::DomainPool pool = detail::buildDomainPool(input, r, step);
     if (pool.entryCount <= 0) {
         return {};
     }
-    const int blockLen = pool.blockLen;
 
     std::unique_ptr<IDomainSearcher> searcher;
     if (usePluggableSearcher) {
@@ -432,468 +264,47 @@ std::vector<BlockTransform> encodePlane(
         }
     }
 
-    std::vector<BlockTransform> transforms(totalBlocks);
-
-    const unsigned int hw = std::thread::hardware_concurrency();
-    const int workerCount = params.threads > 0
-        ? params.threads
-        : static_cast<int>(std::max(1u, hw));
-    const int actualThreads = std::min(workerCount, totalBlocks);
-
-    ComputeBackend actualBackendUsed = ComputeBackend::Cpu;
+    std::vector<BlockTransform> transforms(static_cast<std::size_t>(totalBlocks));
     int fallbackStartBlock = 0;
 
-    // Accelerated batched matrix multiplication path:
-    // Computes dotMatrix = R_tile * D^T for tiles of centered range blocks against
-    // the contiguous DomainPool using Apple Accelerate, NVIDIA CUDA, or Intel oneMKL.
-    if (activeBackend != ComputeBackend::Cpu && activeBackend != ComputeBackend::AppleMetal && pool.entryCount >= 1) {
-        MatMulBContext bCtx;
-        std::string initErr;
-        const bool ctxReady = bCtx.init(
-            activeBackend,
-            pool.entryCount,
-            blockLen,
-            pool.centeredPixels.data(),
-            &initErr);
-
-        bool backendFailed = false;
-        if (!ctxReady) {
-            std::cerr << "Warning: failed to initialize backend '" << backendName(activeBackend)
-                      << "'; falling back to CPU";
-            if (!initErr.empty()) {
-                std::cerr << " (" << initErr << ")";
-            }
-            std::cerr << ".\n";
-            backendFailed = true;
-        }
-
-        const bool isCuda = (activeBackend == ComputeBackend::NvidiaCuda);
-        const bool useResidentB = (isCuda && bCtx.valid());
-        const std::size_t kMaxTileBytes = isCuda
-            ? (64u * 1024u * 1024u)  // 64 MiB cap for GPU batching
-            : (16u * 1024u * 1024u); // 16 MiB scratch cap for CPU BLAS
-        const std::size_t kPreferredTileRows = 256u;
-
-        // Use 2D (M, N) tiling whenever B is not pinned as a single resident GPU
-        // matrix so large domain pools (e.g., step=1 on high-res photos) never
-        // collapse tileSize to 1, starve AMX/BLAS, or allocate huge dotMatrix rows.
-        int tileSize = 1;
-        int nTileSize = pool.entryCount;
-        if (useResidentB) {
-            const std::size_t rowBytes = static_cast<std::size_t>(pool.entryCount) * sizeof(float);
-            const std::size_t maxRowsByMem = rowBytes > 0
-                ? std::max<std::size_t>(1u, kMaxTileBytes / rowBytes)
-                : 1u;
-            tileSize = static_cast<int>(std::min<std::size_t>(
-                std::min<std::size_t>(kPreferredTileRows, maxRowsByMem),
-                static_cast<std::size_t>(totalBlocks)));
-        } else {
-            tileSize = static_cast<int>(std::min<std::size_t>(
-                kPreferredTileRows,
-                static_cast<std::size_t>(totalBlocks)));
-            const std::size_t colBytes = static_cast<std::size_t>(tileSize) * sizeof(float);
-            const std::size_t maxColsByMem = colBytes > 0
-                ? std::max<std::size_t>(1u, kMaxTileBytes / colBytes)
-                : 1u;
-            nTileSize = static_cast<int>(std::min<std::size_t>(
-                maxColsByMem,
-                static_cast<std::size_t>(pool.entryCount)));
-        }
-
-        std::vector<float> rTile(static_cast<std::size_t>(tileSize) * blockLen);
-        std::vector<float> rMeans(tileSize);
-        std::vector<float> rNormSq(tileSize);
-        std::vector<float> bestErrors(tileSize);
-        std::vector<BlockTransform> bestTransforms(tileSize);
-        std::vector<int> activeBlockIndices;
-        activeBlockIndices.reserve(tileSize);
-        std::vector<float> dotMatrix;
-        dotMatrix.reserve(static_cast<std::size_t>(tileSize) * static_cast<std::size_t>(nTileSize));
-
-        int completed = 0;
-
-        for (int tileStart = 0; tileStart < totalBlocks && !backendFailed; tileStart += tileSize) {
-            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                return {};
-            }
-
-            const int tileEnd = std::min(tileStart + tileSize, totalBlocks);
-            activeBlockIndices.clear();
-            int activeCount = 0;
-
-            for (int bIdx = tileStart; bIdx < tileEnd; ++bIdx) {
-                const int gx = bIdx % gridW;
-                const int gy = bIdx / gridW;
-                const int rx = gx * r;
-                const int ry = gy * r;
-
-                float* dstRow = rTile.data() + static_cast<std::size_t>(activeCount) * blockLen;
-                float rSum = 0.0f;
-                for (int y = 0; y < r; ++y) {
-                    for (int x = 0; x < r; ++x) {
-                        const float v = input.at(rx + x, ry + y);
-                        dstRow[y * r + x] = v;
-                        rSum += v;
-                    }
-                }
-                const float mean = rSum / static_cast<float>(blockLen);
-
-                float normSq = 0.0f;
-                for (int i = 0; i < blockLen; ++i) {
-                    const float v = dstRow[i] - mean;
-                    dstRow[i] = v;
-                    normSq += v * v;
-                }
-
-                if (normSq <= kVarianceEpsilon) {
-                    BlockTransform best;
-                    best.domainX = 0;
-                    best.domainY = 0;
-                    best.symmetry = 0;
-                    best.scale = 0.0f;
-                    best.offset = mean;
-                    transforms[bIdx] = best;
-                } else {
-                    rMeans[activeCount] = mean;
-                    rNormSq[activeCount] = normSq;
-                    bestErrors[activeCount] = std::numeric_limits<float>::infinity();
-                    bestTransforms[activeCount] = BlockTransform{};
-                    activeBlockIndices.push_back(bIdx);
-                    ++activeCount;
-                }
-            }
-
-            if (activeCount > 0) {
-                for (int domStart = 0; domStart < pool.entryCount && !backendFailed; domStart += nTileSize) {
-                    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                        return {};
-                    }
-
-                    const int domCount = std::min(nTileSize, pool.entryCount - domStart);
-                    dotMatrix.resize(static_cast<std::size_t>(activeCount) * static_cast<std::size_t>(domCount));
-                    const float* bTilePtr = pool.centeredPixels.data()
-                        + static_cast<std::size_t>(domStart) * static_cast<std::size_t>(blockLen);
-                    MatMulBContext* domCtx = useResidentB ? &bCtx : nullptr;
-
-                    std::string backendErr;
-                    if (!matMulNT(
-                            activeBackend,
-                            activeCount,
-                            domCount,
-                            blockLen,
-                            rTile.data(),
-                            bTilePtr,
-                            dotMatrix.data(),
-                            &backendErr,
-                            domCtx)) {
-                        std::cerr << "Warning: backend '" << backendName(activeBackend)
-                                  << "' failed at runtime; falling back to CPU";
-                        if (!backendErr.empty()) {
-                            std::cerr << " (" << backendErr << ")";
-                        }
-                        std::cerr << ".\n";
-                        fallbackStartBlock = tileStart;
-                        backendFailed = true;
-                        break;
-                    }
-
-                    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                        return {};
-                    }
-
-                    auto selectBest = [&](int rowStart, int rowEnd) {
-                        for (int row = rowStart; row < rowEnd; ++row) {
-                            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                                return;
-                            }
-                            const float mean = rMeans[row];
-                            const float normSq = rNormSq[row];
-                            const float* dots = dotMatrix.data()
-                                + static_cast<std::size_t>(row) * static_cast<std::size_t>(domCount);
-
-                            float bestError = bestErrors[row];
-                            BlockTransform best = bestTransforms[row];
-
-                            for (int j = 0; j < domCount; ++j) {
-                                if ((j & 255) == 0 && cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                                    return;
-                                }
-                                const int e = domStart + j;
-                                const float dNormSq = pool.normSq[e];
-                                if (!(dNormSq > kVarianceEpsilon)) {
-                                    continue;
-                                }
-                                const float dot = dots[j];
-                                const float scale = std::clamp(dot / dNormSq, -maxScale, maxScale);
-                                const float err = normSq - 2.0f * scale * dot + scale * scale * dNormSq;
-
-                                if (err < bestError) {
-                                    bestError = err;
-                                    best.domainX = pool.domainX[e];
-                                    best.domainY = pool.domainY[e];
-                                    best.symmetry = pool.symmetry[e];
-                                    best.scale = scale;
-                                    best.offset = mean - scale * pool.means[e];
-                                }
-                            }
-
-                            bestErrors[row] = bestError;
-                            bestTransforms[row] = best;
-                        }
-                    };
-
-                    const int scanThreads = std::min(actualThreads, activeCount);
-                    if (scanThreads <= 1 || domCount < 512) {
-                        selectBest(0, activeCount);
-                    } else {
-                        std::vector<std::thread> threads;
-                        threads.reserve(scanThreads);
-                        const int chunk = (activeCount + scanThreads - 1) / scanThreads;
-                        for (int t = 0; t < scanThreads; ++t) {
-                            const int rs = t * chunk;
-                            const int re = std::min(rs + chunk, activeCount);
-                            if (rs < re) {
-                                threads.emplace_back(selectBest, rs, re);
-                            }
-                        }
-                        for (auto& th : threads) {
-                            th.join();
-                        }
-                    }
-                }
-
-                if (!backendFailed) {
-                    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                        return {};
-                    }
-                    for (int row = 0; row < activeCount; ++row) {
-                        transforms[activeBlockIndices[row]] = bestTransforms[row];
-                    }
-                }
-            }
-
-            if (backendFailed) {
-                break;
-            }
-
-            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                return {};
-            }
-
-            completed = tileEnd;
-            if (monotonicProgress) {
-                monotonicProgress(completed, totalBlocks);
-            }
-        }
-
-        if (!backendFailed) {
-            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                return {};
-            }
-            actualBackendUsed = activeBackend;
+    // 3. Tiled BLAS/GEMM path (Apple Accelerate, Intel oneMKL, NVIDIA CUDA).
+    if (activeBackend != ComputeBackend::Cpu && activeBackend != ComputeBackend::AppleMetal) {
+        if (detail::encodePlaneBlas(
+                activeBackend,
+                input,
+                pool,
+                r,
+                maxScale,
+                params.threads,
+                transforms,
+                monotonicProgress,
+                cancelFlag,
+                fallbackStartBlock)) {
             if (backendUsedOut) {
-                *backendUsedOut = actualBackendUsed;
+                *backendUsedOut = activeBackend;
             }
             return transforms;
         }
-        // Resume remaining blocks on the portable CPU implementation so completed
-        // tiles are preserved and progress remains monotonic.
+        if (detail::isCancelled(cancelFlag)) {
+            return {};
+        }
     }
 
+    // 4. Portable multi-threaded CPU fallback (resumes from fallbackStartBlock).
     if (backendUsedOut) {
         *backendUsedOut = ComputeBackend::Cpu;
     }
-
-    std::atomic<int> nextBlock{fallbackStartBlock};
-    std::atomic<int> completedBlocks{fallbackStartBlock};
-
-    auto worker = [&]() {
-#if FIC_X86_RUNTIME_AVX2
-        const bool useAvx2 = cpuSupportsAvx2Fma();
-#endif
-        constexpr int kBatch = 4;
-        std::vector<float> batchBuf(static_cast<std::size_t>(kBatch) * blockLen);
-        float batchMean[kBatch] = {};
-        float batchNormSq[kBatch] = {};
-        int batchBlockIdx[kBatch] = {};
-        int activePos[kBatch] = {};
-
-        auto finishBlock = [&](int slot, int bestIdx, float bestScale) {
-            BlockTransform best;
-            if (bestIdx >= 0) {
-                best.domainX = pool.domainX[bestIdx];
-                best.domainY = pool.domainY[bestIdx];
-                best.symmetry = pool.symmetry[bestIdx];
-                best.scale = bestScale;
-                best.offset = batchMean[slot] - bestScale * pool.means[bestIdx];
-            }
-            transforms[batchBlockIdx[slot]] = best;
-        };
-
-        while (true) {
-            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                return;
-            }
-
-            const int baseIdx = nextBlock.fetch_add(kBatch, std::memory_order_relaxed);
-            if (baseIdx >= totalBlocks) {
-                return;
-            }
-            const int batchCount = std::min(kBatch, totalBlocks - baseIdx);
-
-            int activeCount = 0;
-            for (int s = 0; s < batchCount; ++s) {
-                const int bIdx = baseIdx + s;
-                batchBlockIdx[s] = bIdx;
-                const int gx = bIdx % gridW;
-                const int gy = bIdx / gridW;
-                const int rx = gx * r;
-                const int ry = gy * r;
-
-                float* rCentered = batchBuf.data() + static_cast<std::size_t>(s) * blockLen;
-                float rSum = 0.0f;
-                for (int y = 0; y < r; ++y) {
-                    for (int x = 0; x < r; ++x) {
-                        const float v = input.at(rx + x, ry + y);
-                        rCentered[y * r + x] = v;
-                        rSum += v;
-                    }
-                }
-                const float rMean = rSum / static_cast<float>(blockLen);
-                batchMean[s] = rMean;
-
-                float rNormSq = 0.0f;
-                for (int i = 0; i < blockLen; ++i) {
-                    const float v = rCentered[i] - rMean;
-                    rCentered[i] = v;
-                    rNormSq += v * v;
-                }
-                batchNormSq[s] = rNormSq;
-
-                if (rNormSq <= kVarianceEpsilon) {
-                    BlockTransform best;
-                    best.domainX = 0;
-                    best.domainY = 0;
-                    best.symmetry = 0;
-                    best.scale = 0.0f;
-                    best.offset = rMean;
-                    transforms[bIdx] = best;
-                } else {
-                    activePos[activeCount++] = s;
-                }
-            }
-
-#if FIC_X86_RUNTIME_AVX2
-            if (!searcher && useAvx2 && activeCount == kBatch) {
-                const float* p0 = batchBuf.data() + static_cast<std::size_t>(activePos[0]) * blockLen;
-                const float* p1 = batchBuf.data() + static_cast<std::size_t>(activePos[1]) * blockLen;
-                const float* p2 = batchBuf.data() + static_cast<std::size_t>(activePos[2]) * blockLen;
-                const float* p3 = batchBuf.data() + static_cast<std::size_t>(activePos[3]) * blockLen;
-                const float ns[4] = {
-                    batchNormSq[activePos[0]],
-                    batchNormSq[activePos[1]],
-                    batchNormSq[activePos[2]],
-                    batchNormSq[activePos[3]]
-                };
-                int bestIdx[4] = {-1, -1, -1, -1};
-                float bestErr[4] = {
-                    std::numeric_limits<float>::infinity(),
-                    std::numeric_limits<float>::infinity(),
-                    std::numeric_limits<float>::infinity(),
-                    std::numeric_limits<float>::infinity()
-                };
-                float bestScale[4] = {};
-                searchBestDomainBatch4Avx2(
-                    pool, p0, p1, p2, p3, blockLen, ns, maxScale, cancelFlag, bestIdx, bestErr, bestScale);
-                if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                    return;
-                }
-                for (int k = 0; k < 4; ++k) {
-                    finishBlock(activePos[k], bestIdx[k], bestScale[k]);
-                }
-            } else
-#endif
-            {
-                for (int k = 0; k < activeCount; ++k) {
-                    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                        return;
-                    }
-                    const int s = activePos[k];
-                    const float* rCentered = batchBuf.data() + static_cast<std::size_t>(s) * blockLen;
-                    const float rNormSq = batchNormSq[s];
-                    float bestError = std::numeric_limits<float>::infinity();
-                    int bestIdx = -1;
-                    float bestScale = 0.0f;
-
-                    if (searcher) {
-                        SearchQuery query;
-                        query.rCentered = rCentered;
-                        query.rNormSq = rNormSq;
-                        query.maxScale = maxScale;
-                        query.cancelFlag = cancelFlag;
-                        const SearchMatch match = searcher->search(pool, query);
-                        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                            return;
-                        }
-                        bestIdx = match.domainIndex;
-                        bestScale = match.scale;
-                    } else
-#if FIC_X86_RUNTIME_AVX2
-                    if (useAvx2) {
-                        bestIdx = searchBestDomainAvx2(
-                            pool, rCentered, blockLen, rNormSq, maxScale, cancelFlag, bestError, bestScale);
-                        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                            return;
-                        }
-                    } else
-#endif
-                    {
-                        for (int e = 0; e < pool.entryCount; ++e) {
-                            if (cancelFlag && (e & 1023) == 0 && cancelFlag->load(std::memory_order_relaxed)) {
-                                return;
-                            }
-                            const float dNormSq = pool.normSq[e];
-                            if (!(dNormSq > kVarianceEpsilon)) {
-                                continue;
-                            }
-
-                            const float* dPtr = pool.centeredPixels.data() + static_cast<std::size_t>(e) * blockLen;
-                            float dot = 0.0f;
-                            for (int i = 0; i < blockLen; ++i) {
-                                dot += rCentered[i] * dPtr[i];
-                            }
-
-                            const float scale = std::clamp(dot / dNormSq, -maxScale, maxScale);
-                            updateBestCandidate(e, dot, dNormSq, scale, rNormSq, bestIdx, bestError, bestScale);
-                        }
-                    }
-
-                    finishBlock(s, bestIdx, bestScale);
-                }
-            }
-
-            const int prevDone = completedBlocks.fetch_add(batchCount, std::memory_order_relaxed);
-            const int done = prevDone + batchCount;
-            if (monotonicProgress && (done == totalBlocks || (prevDone / 16) != (done / 16))) {
-                monotonicProgress(done, totalBlocks);
-            }
-        }
-    };
-
-    if (actualThreads <= 1) {
-        worker();
-    } else {
-        std::vector<std::thread> threads;
-        threads.reserve(actualThreads);
-        for (int t = 0; t < actualThreads; ++t) {
-            threads.emplace_back(worker);
-        }
-        for (auto& th : threads) {
-            th.join();
-        }
-    }
-
-    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+    if (!detail::encodePlaneCpuRange(
+            input,
+            pool,
+            r,
+            maxScale,
+            params.threads,
+            fallbackStartBlock,
+            transforms,
+            monotonicProgress,
+            cancelFlag,
+            searcher.get())) {
         return {};
     }
 
@@ -1104,232 +515,6 @@ bool readTransforms(
     }
     return true;
 }
-
-#if FIC_X86_RUNTIME_AVX2
-bool cpuSupportsAvx2Fma() noexcept {
-    static const bool kSupported =
-        __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-    return kSupported;
-}
-
-__attribute__((target("avx2,fma")))
-inline float hsum256(__m256 v) noexcept {
-    const __m128 lo = _mm256_castps256_ps128(v);
-    const __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 sum = _mm_add_ps(lo, hi);
-    __m128 shuf = _mm_movehdup_ps(sum);
-    sum = _mm_add_ps(sum, shuf);
-    shuf = _mm_movehl_ps(shuf, sum);
-    sum = _mm_add_ss(sum, shuf);
-    return _mm_cvtss_f32(sum);
-}
-
-// Runtime-dispatched AVX2+FMA domain search keeping range pixels in YMM registers.
-__attribute__((target("avx2,fma")))
-int searchBestDomainAvx2(
-    const DomainPool& pool,
-    const float* rCentered,
-    int blockLen,
-    float rNormSq,
-    float maxScale,
-    const std::atomic<bool>* cancelFlag,
-    float& bestErrorOut,
-    float& bestScaleOut) noexcept {
-
-    const int entryCount = pool.entryCount;
-    const float* normSqPtr = pool.normSq.data();
-    const float* dBase = pool.centeredPixels.data();
-
-    int bestIdx = -1;
-    float bestError = bestErrorOut;
-    float bestScale = 0.0f;
-
-    if (blockLen == 16) {
-        const __m256 r0 = _mm256_loadu_ps(rCentered);
-        const __m256 r1 = _mm256_loadu_ps(rCentered + 8);
-        for (int e = 0; e < entryCount; ++e) {
-            if (cancelFlag && (e & 1023) == 0 && cancelFlag->load(std::memory_order_relaxed)) {
-                return -1;
-            }
-            const float dNormSq = normSqPtr[e];
-            if (!(dNormSq > kVarianceEpsilon)) {
-                continue;
-            }
-            const float* dPtr = dBase + static_cast<std::size_t>(e) * 16;
-            const __m256 d0 = _mm256_loadu_ps(dPtr);
-            const __m256 d1 = _mm256_loadu_ps(dPtr + 8);
-            const __m256 acc = _mm256_fmadd_ps(r1, d1, _mm256_mul_ps(r0, d0));
-            const float dot = hsum256(acc);
-            const float scale = std::clamp(dot / dNormSq, -maxScale, maxScale);
-            updateBestCandidate(e, dot, dNormSq, scale, rNormSq, bestIdx, bestError, bestScale);
-        }
-    } else if (blockLen == 64) {
-        const __m256 r0 = _mm256_loadu_ps(rCentered + 0);
-        const __m256 r1 = _mm256_loadu_ps(rCentered + 8);
-        const __m256 r2 = _mm256_loadu_ps(rCentered + 16);
-        const __m256 r3 = _mm256_loadu_ps(rCentered + 24);
-        const __m256 r4 = _mm256_loadu_ps(rCentered + 32);
-        const __m256 r5 = _mm256_loadu_ps(rCentered + 40);
-        const __m256 r6 = _mm256_loadu_ps(rCentered + 48);
-        const __m256 r7 = _mm256_loadu_ps(rCentered + 56);
-        for (int e = 0; e < entryCount; ++e) {
-            if (cancelFlag && (e & 1023) == 0 && cancelFlag->load(std::memory_order_relaxed)) {
-                return -1;
-            }
-            const float dNormSq = normSqPtr[e];
-            if (!(dNormSq > kVarianceEpsilon)) {
-                continue;
-            }
-            const float* dPtr = dBase + static_cast<std::size_t>(e) * 64;
-            __m256 acc0 = _mm256_mul_ps(r0, _mm256_loadu_ps(dPtr + 0));
-            __m256 acc1 = _mm256_mul_ps(r1, _mm256_loadu_ps(dPtr + 8));
-            acc0 = _mm256_fmadd_ps(r2, _mm256_loadu_ps(dPtr + 16), acc0);
-            acc1 = _mm256_fmadd_ps(r3, _mm256_loadu_ps(dPtr + 24), acc1);
-            acc0 = _mm256_fmadd_ps(r4, _mm256_loadu_ps(dPtr + 32), acc0);
-            acc1 = _mm256_fmadd_ps(r5, _mm256_loadu_ps(dPtr + 40), acc1);
-            acc0 = _mm256_fmadd_ps(r6, _mm256_loadu_ps(dPtr + 48), acc0);
-            acc1 = _mm256_fmadd_ps(r7, _mm256_loadu_ps(dPtr + 56), acc1);
-            const float dot = hsum256(_mm256_add_ps(acc0, acc1));
-            const float scale = std::clamp(dot / dNormSq, -maxScale, maxScale);
-            updateBestCandidate(e, dot, dNormSq, scale, rNormSq, bestIdx, bestError, bestScale);
-        }
-    } else {
-        for (int e = 0; e < entryCount; ++e) {
-            if (cancelFlag && (e & 1023) == 0 && cancelFlag->load(std::memory_order_relaxed)) {
-                return -1;
-            }
-            const float dNormSq = normSqPtr[e];
-            if (!(dNormSq > kVarianceEpsilon)) {
-                continue;
-            }
-            const float* dPtr = dBase + static_cast<std::size_t>(e) * blockLen;
-            __m256 acc = _mm256_setzero_ps();
-            int i = 0;
-            for (; i + 8 <= blockLen; i += 8) {
-                acc = _mm256_fmadd_ps(_mm256_loadu_ps(rCentered + i), _mm256_loadu_ps(dPtr + i), acc);
-            }
-            float dot = hsum256(acc);
-            for (; i < blockLen; ++i) {
-                dot += rCentered[i] * dPtr[i];
-            }
-            const float scale = std::clamp(dot / dNormSq, -maxScale, maxScale);
-            updateBestCandidate(e, dot, dNormSq, scale, rNormSq, bestIdx, bestError, bestScale);
-        }
-    }
-
-    bestErrorOut = bestError;
-    bestScaleOut = bestScale;
-    return bestIdx;
-}
-
-// Processes 4 range blocks per domain-pool scan, reusing each domain load 4x.
-// Note: uses precomputed invDNormSq = 1.0f / dNormSq for throughput (may differ
-// by ~1 ULP from dot / dNormSq on near-tie domain candidates).
-__attribute__((target("avx2,fma")))
-void searchBestDomainBatch4Avx2(
-    const DomainPool& pool,
-    const float* r0,
-    const float* r1,
-    const float* r2,
-    const float* r3,
-    int blockLen,
-    const float rNormSq[4],
-    float maxScale,
-    const std::atomic<bool>* cancelFlag,
-    int bestIdxOut[4],
-    float bestErrorOut[4],
-    float bestScaleOut[4]) noexcept {
-
-    const int entryCount = pool.entryCount;
-    const float* normSqPtr = pool.normSq.data();
-    const float* dBase = pool.centeredPixels.data();
-
-    float bErr0 = bestErrorOut[0], bErr1 = bestErrorOut[1], bErr2 = bestErrorOut[2], bErr3 = bestErrorOut[3];
-    float bScale0 = 0.0f, bScale1 = 0.0f, bScale2 = 0.0f, bScale3 = 0.0f;
-    int bIdx0 = -1, bIdx1 = -1, bIdx2 = -1, bIdx3 = -1;
-    const float rns0 = rNormSq[0], rns1 = rNormSq[1], rns2 = rNormSq[2], rns3 = rNormSq[3];
-
-    if (blockLen == 16) {
-        const __m256 r0a = _mm256_loadu_ps(r0);
-        const __m256 r0b = _mm256_loadu_ps(r0 + 8);
-        const __m256 r1a = _mm256_loadu_ps(r1);
-        const __m256 r1b = _mm256_loadu_ps(r1 + 8);
-        const __m256 r2a = _mm256_loadu_ps(r2);
-        const __m256 r2b = _mm256_loadu_ps(r2 + 8);
-        const __m256 r3a = _mm256_loadu_ps(r3);
-        const __m256 r3b = _mm256_loadu_ps(r3 + 8);
-
-        for (int e = 0; e < entryCount; ++e) {
-            if (cancelFlag && (e & 1023) == 0 && cancelFlag->load(std::memory_order_relaxed)) {
-                return;
-            }
-            const float dNormSq = normSqPtr[e];
-            if (!(dNormSq > kVarianceEpsilon)) {
-                continue;
-            }
-            const float invDNormSq = 1.0f / dNormSq;
-            const float* dPtr = dBase + static_cast<std::size_t>(e) * 16;
-            const __m256 da = _mm256_loadu_ps(dPtr);
-            const __m256 db = _mm256_loadu_ps(dPtr + 8);
-
-            const float dot0 = hsum256(_mm256_fmadd_ps(r0b, db, _mm256_mul_ps(r0a, da)));
-            const float dot1 = hsum256(_mm256_fmadd_ps(r1b, db, _mm256_mul_ps(r1a, da)));
-            const float dot2 = hsum256(_mm256_fmadd_ps(r2b, db, _mm256_mul_ps(r2a, da)));
-            const float dot3 = hsum256(_mm256_fmadd_ps(r3b, db, _mm256_mul_ps(r3a, da)));
-
-            updateBestCandidate(e, dot0, dNormSq, std::clamp(dot0 * invDNormSq, -maxScale, maxScale), rns0, bIdx0, bErr0, bScale0);
-            updateBestCandidate(e, dot1, dNormSq, std::clamp(dot1 * invDNormSq, -maxScale, maxScale), rns1, bIdx1, bErr1, bScale1);
-            updateBestCandidate(e, dot2, dNormSq, std::clamp(dot2 * invDNormSq, -maxScale, maxScale), rns2, bIdx2, bErr2, bScale2);
-            updateBestCandidate(e, dot3, dNormSq, std::clamp(dot3 * invDNormSq, -maxScale, maxScale), rns3, bIdx3, bErr3, bScale3);
-        }
-    } else {
-        for (int e = 0; e < entryCount; ++e) {
-            if (cancelFlag && (e & 1023) == 0 && cancelFlag->load(std::memory_order_relaxed)) {
-                return;
-            }
-            const float dNormSq = normSqPtr[e];
-            if (!(dNormSq > kVarianceEpsilon)) {
-                continue;
-            }
-            const float invDNormSq = 1.0f / dNormSq;
-            const float* dPtr = dBase + static_cast<std::size_t>(e) * blockLen;
-
-            __m256 a0 = _mm256_setzero_ps();
-            __m256 a1 = _mm256_setzero_ps();
-            __m256 a2 = _mm256_setzero_ps();
-            __m256 a3 = _mm256_setzero_ps();
-            int i = 0;
-            for (; i + 8 <= blockLen; i += 8) {
-                const __m256 dv = _mm256_loadu_ps(dPtr + i);
-                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + i), dv, a0);
-                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + i), dv, a1);
-                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + i), dv, a2);
-                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(r3 + i), dv, a3);
-            }
-            float dot0 = hsum256(a0);
-            float dot1 = hsum256(a1);
-            float dot2 = hsum256(a2);
-            float dot3 = hsum256(a3);
-            for (; i < blockLen; ++i) {
-                const float dv = dPtr[i];
-                dot0 += r0[i] * dv;
-                dot1 += r1[i] * dv;
-                dot2 += r2[i] * dv;
-                dot3 += r3[i] * dv;
-            }
-
-            updateBestCandidate(e, dot0, dNormSq, std::clamp(dot0 * invDNormSq, -maxScale, maxScale), rns0, bIdx0, bErr0, bScale0);
-            updateBestCandidate(e, dot1, dNormSq, std::clamp(dot1 * invDNormSq, -maxScale, maxScale), rns1, bIdx1, bErr1, bScale1);
-            updateBestCandidate(e, dot2, dNormSq, std::clamp(dot2 * invDNormSq, -maxScale, maxScale), rns2, bIdx2, bErr2, bScale2);
-            updateBestCandidate(e, dot3, dNormSq, std::clamp(dot3 * invDNormSq, -maxScale, maxScale), rns3, bIdx3, bErr3, bScale3);
-        }
-    }
-
-    bestIdxOut[0] = bIdx0; bestIdxOut[1] = bIdx1; bestIdxOut[2] = bIdx2; bestIdxOut[3] = bIdx3;
-    bestErrorOut[0] = bErr0; bestErrorOut[1] = bErr1; bestErrorOut[2] = bErr2; bestErrorOut[3] = bErr3;
-    bestScaleOut[0] = bScale0; bestScaleOut[1] = bScale1; bestScaleOut[2] = bScale2; bestScaleOut[3] = bScale3;
-}
-#endif
 
 } // namespace
 
