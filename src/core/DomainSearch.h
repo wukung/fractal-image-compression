@@ -80,6 +80,11 @@ std::string searchStrategyKeyList(std::string_view separator);
 // Returns true if the given search strategy can run on GPU/BLAS backends.
 bool searchStrategySupportsAcceleratedBackend(SearchStrategy strategy) noexcept;
 
+// True if encoding with these settings can use a backend other than the CPU.
+[[nodiscard]] inline bool supportsAcceleratedBackend(PartitionMode partition, SearchStrategy strategy) noexcept {
+    return partition == PartitionMode::Uniform && searchStrategySupportsAcceleratedBackend(strategy);
+}
+
 // Parses a case-insensitive CLI key or alias.
 bool parseSearchStrategyKey(std::string_view key, SearchStrategy& out) noexcept;
 

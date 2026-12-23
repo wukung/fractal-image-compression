@@ -9,6 +9,7 @@
 
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -49,11 +50,20 @@ bool parseRawSpec(const QString& spec, int& width, int& height, int& channels) {
 }
 
 void printUsage() {
-    const std::string search = fic::searchStrategyKeyList("|");
     std::cerr
         << "Usage: fic_cli --hwinfo\n"
-        << "       fic_cli [--ycbcr] [--fast] [--backend <auto|cpu|metal|apple|nvidia|intel>] [--search <" << search << ">] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
-        << "       fic_cli [--ycbcr] [--fast] [--backend <auto|cpu|metal|apple|nvidia|intel>] [--search <" << search << ">] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n";
+        << "       fic_cli [options] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
+        << "       fic_cli [options] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
+        << "Options:\n"
+        << "  --ycbcr                 Encode color images as YCbCr 4:2:0\n"
+        << "  --backend <name>        auto|cpu|metal|apple|nvidia|intel\n"
+        << "  --search <strategy>     " << fic::searchStrategyKeyList("|") << "\n"
+        << "  --fast                  Same as --search fast\n"
+        << "  --partition <mode>      uniform|quadtree\n"
+        << "  --max-range <size>      Largest quadtree block: range_size times a power of 2 (default 16)\n"
+        << "  --tolerance <rms>       Quadtree: split blocks with a higher RMS error (default 8)\n"
+        << "  --deblock               Smooth seams of range blocks of 8 or more pixels after decoding\n"
+        << "  --save-fic <path>       Also write the compressed .fic file\n";
 }
 
 void printHardwareInfo() {
@@ -84,6 +94,15 @@ int main(int argc, char* argv[]) {
     int rawC = 0;
     fic::ComputeBackend requestedBackend = fic::ComputeBackend::Auto;
     fic::SearchStrategy requestedSearch = fic::SearchStrategy::Exhaustive;
+    fic::CompressionParams params;
+    fic::PostFilter postFilter = fic::PostFilter::None;
+    QString ficPath;
+    bool quadtreeOption = false;
+    const auto invalidOption = [](const char* message) {
+        std::cerr << message << "\n";
+        printUsage();
+        return 1;
+    };
 
     while (argIdx < argc) {
         const std::string arg = argv[argIdx];
@@ -110,6 +129,37 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             argIdx += 2;
+        } else if (arg == "--partition") {
+            const std::string mode = argIdx + 1 < argc ? argv[argIdx + 1] : "";
+            if (mode != "uniform" && mode != "quadtree") {
+                return invalidOption("Invalid partition mode (expected uniform or quadtree).");
+            }
+            params.partition = mode == "quadtree" ? fic::PartitionMode::Quadtree : fic::PartitionMode::Uniform;
+            argIdx += 2;
+        } else if (arg == "--max-range") {
+            if (argIdx + 1 >= argc || !parseStrictPositiveInt(argv[argIdx + 1], params.maxRangeSize)) {
+                return invalidOption("Invalid --max-range value (expected a positive integer).");
+            }
+            quadtreeOption = true;
+            argIdx += 2;
+        } else if (arg == "--tolerance") {
+            bool parsed = false;
+            const float value = argIdx + 1 < argc ? QString::fromLocal8Bit(argv[argIdx + 1]).toFloat(&parsed) : 0.0f;
+            if (!parsed || !std::isfinite(value) || value < 0.0f) {
+                return invalidOption("Invalid --tolerance value (expected a non-negative number).");
+            }
+            params.quadtreeTolerance = value;
+            quadtreeOption = true;
+            argIdx += 2;
+        } else if (arg == "--deblock") {
+            postFilter = fic::PostFilter::Deblock;
+            ++argIdx;
+        } else if (arg == "--save-fic") {
+            if (argIdx + 1 >= argc) {
+                return invalidOption("--save-fic needs a file name.");
+            }
+            ficPath = QString::fromLocal8Bit(argv[argIdx + 1]);
+            argIdx += 2;
         } else if (arg == "--raw") {
             if (argIdx + 1 >= argc || !parseRawSpec(QString::fromLocal8Bit(argv[argIdx + 1]), rawW, rawH, rawC)) {
                 printUsage();
@@ -130,14 +180,19 @@ int main(int argc, char* argv[]) {
     const QString inputPath = QString::fromLocal8Bit(argv[argIdx]);
     const QString outputPath = QString::fromLocal8Bit(argv[argIdx + 1]);
 
-    fic::CompressionParams params;
     params.backend = requestedBackend;
     params.searchStrategy = requestedSearch;
-    if (!fic::searchStrategySupportsAcceleratedBackend(requestedSearch)
+    const bool quadtree = params.partition == fic::PartitionMode::Quadtree;
+    if (quadtreeOption && !quadtree) {
+        std::cerr << "Warning: --max-range and --tolerance only apply to --partition quadtree.\n";
+    }
+    if (!fic::supportsAcceleratedBackend(params.partition, requestedSearch)
         && requestedBackend != fic::ComputeBackend::Auto
         && requestedBackend != fic::ComputeBackend::Cpu) {
-        std::cerr << "Warning: search strategy '" << fic::searchStrategyShortKey(requestedSearch)
-                  << "' runs on CPU; overriding requested backend '"
+        std::cerr << "Warning: "
+                  << (quadtree ? std::string("quadtree partitioning")
+                               : "search strategy '" + std::string(fic::searchStrategyShortKey(requestedSearch)) + "'")
+                  << " runs on CPU; overriding requested backend '"
                   << fic::backendName(requestedBackend) << "'.\n";
     } else if (requestedBackend != fic::ComputeBackend::Auto && !fic::isBackendAvailable(requestedBackend)) {
         std::cerr << "Warning: backend '" << fic::backendName(requestedBackend)
@@ -179,7 +234,7 @@ int main(int argc, char* argv[]) {
     }
 
     const auto t2 = std::chrono::steady_clock::now();
-    const fic::Image decoded = fic::decode(compressed, decodeIters);
+    const fic::Image decoded = fic::decode(compressed, decodeIters, 0, postFilter);
     const auto t3 = std::chrono::steady_clock::now();
     if (decoded.empty()) {
         std::cerr << "Decoding failed.\n";
@@ -192,6 +247,12 @@ int main(int argc, char* argv[]) {
 
     if (!fic::qt::saveImageFile(fic::qt::toQImage(decoded), outputPath, &err)) {
         std::cerr << err.toStdString() << "\n";
+        return 1;
+    }
+
+    std::string ficErr;
+    if (!ficPath.isEmpty() && !fic::saveCompressed(compressed, ficPath.toStdString(), &ficErr)) {
+        std::cerr << ficErr << "\n";
         return 1;
     }
 
@@ -210,6 +271,7 @@ int main(int argc, char* argv[]) {
               << ", " << compressed.totalBlocks() << " blocks)"
               << " | backend=" << fic::backendName(compressed.backendUsed)
               << " | search=" << fic::searchStrategyShortKey(compressed.searchStrategyUsed)
+              << " | partition=" << (quadtree ? "quadtree" : "uniform")
               << " | bitrate=" << bpp << " bpp"
               << " | ratio=" << ratio << ":1"
               << " | encode=" << encMs << "ms"

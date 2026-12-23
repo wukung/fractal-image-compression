@@ -4,6 +4,7 @@
 #include "core/ComputeBackend.h"
 #include "core/DomainPool.h"
 #include "core/DomainSearch.h"
+#include "core/Quadtree.h"
 #include "core/backends/BlasBackend.h"
 #include "core/backends/CpuBackend.h"
 
@@ -19,9 +20,9 @@
 namespace fic {
 namespace {
 
-// Strategies without an accelerated implementation override the requested backend.
+// Strategies and partitions without an accelerated implementation override the requested backend.
 ComputeBackend selectBackend(const CompressionParams& params) {
-    return searchStrategySupportsAcceleratedBackend(params.searchStrategy)
+    return supportsAcceleratedBackend(params.partition, params.searchStrategy)
         ? resolveBackend(params.backend)
         : ComputeBackend::Cpu;
 }
@@ -159,6 +160,14 @@ CompressedImage encodeImpl(
         return fail("Invalid compression parameters.");
     }
 
+    const bool quadtree = params.partition == PartitionMode::Quadtree;
+    if (quadtree && detail::quadtreeMaxLevel(params.rangeSize, params.maxRangeSize) < 0) {
+        return fail("The largest quadtree block must be the range size times a power of 2, at most 256.");
+    }
+    if (quadtree && !(params.quadtreeTolerance >= 0.0f)) {
+        return fail("The quadtree tolerance must not be negative.");
+    }
+
     const int r = params.rangeSize;
     const int d = r * 2;
     const int step = std::max(1, params.domainStep);
@@ -191,6 +200,8 @@ CompressedImage encodeImpl(
     result.domainSize = d;
     result.domainStep = step;
     result.colorSpace = targetSpace;
+    result.partition = params.partition;
+    result.maxRangeSize = quadtree ? params.maxRangeSize : 0;
 
     std::vector<GrayImage> ownedPlanes;
     std::vector<const GrayImage*> planes;
@@ -239,6 +250,7 @@ CompressedImage encodeImpl(
     const ComputeBackend requestedResolved = selectBackend(params);
     result.backendUsed = requestedResolved;
     result.searchStrategyUsed = params.searchStrategy;
+    result.blockLevels.resize(quadtree ? static_cast<std::size_t>(numChannels) : 0u);
     int completedOffset = 0;
     for (int ch = 0; ch < numChannels; ++ch) {
         if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
@@ -254,8 +266,17 @@ CompressedImage encodeImpl(
         }
 
         ComputeBackend channelBackend = requestedResolved;
-        auto transforms = encodePlane(
-            *planes[ch], params, r, step, maxScale, channelProgress, cancelFlag, &channelBackend, errorOut);
+        std::vector<BlockTransform> transforms;
+        if (quadtree) {
+            if (!detail::encodePlaneQuadtree(
+                    *planes[ch], params, detail::planeGeometry(result, ch), transforms, result.blockLevels[ch],
+                    detail::makeMonotonicProgress(channelProgress), cancelFlag, errorOut)) {
+                transforms.clear();
+            }
+        } else {
+            transforms = encodePlane(
+                *planes[ch], params, r, step, maxScale, channelProgress, cancelFlag, &channelBackend, errorOut);
+        }
         if (transforms.empty()) {
             if (errorOut && errorOut->empty() && !detail::isCancelled(cancelFlag)) {
                 *errorOut = "The compute backend failed to encode the image.";
@@ -265,7 +286,7 @@ CompressedImage encodeImpl(
         if (channelBackend == ComputeBackend::Cpu && result.backendUsed != ComputeBackend::Cpu) {
             result.backendUsed = ComputeBackend::Cpu;
         }
-        completedOffset += static_cast<int>(transforms.size());
+        completedOffset += static_cast<int>(result.expectedBlocksForChannel(ch));
         result.channels.push_back(std::move(transforms));
     }
 

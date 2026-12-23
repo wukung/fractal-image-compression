@@ -9,6 +9,17 @@
 
 namespace fic {
 
+namespace detail {
+
+// Position and size of a range block.
+struct RangeBlock {
+    int x = 0;
+    int y = 0;
+    int size = 0;
+};
+
+} // namespace detail
+
 // May be invoked concurrently from multiple worker threads; completion counts
 // can arrive out of order, so callers updating UI progress should be thread-safe
 // and enforce monotonicity.
@@ -19,7 +30,11 @@ using ProgressCallback = std::function<void(int completedBlocks, int totalBlocks
 class Decoder {
 public:
     // threads <= 0 uses one thread per hardware thread; the output never depends on it.
-    explicit Decoder(const CompressedImage& compressed, int threads = 0);
+    explicit Decoder(
+        const CompressedImage& compressed, int threads = 0, PostFilter postFilter = PostFilter::None);
+
+    // Applies to the images returned from now on; the iteration itself is not filtered.
+    void setPostFilter(PostFilter postFilter) noexcept { m_postFilter = postFilter; }
 
     [[nodiscard]] bool isValid() const noexcept { return m_valid; }
     [[nodiscard]] int iteration() const noexcept { return m_iteration; }
@@ -39,9 +54,13 @@ public:
     void reset();
 
 private:
+    [[nodiscard]] detail::RangeBlock blockAt(int channel, int index) const noexcept;
+
     CompressedImage m_compressed;
     std::vector<GrayImage> m_currentPlanes;
     std::vector<GrayImage> m_nextPlanes;
+    std::vector<std::vector<detail::RangeBlock>> m_blocks; // Per channel; empty if uniform
+    PostFilter m_postFilter = PostFilter::None;
     int m_threads = 0;
     int m_iteration = 0;
     bool m_valid = false;
@@ -62,7 +81,8 @@ CompressedImage encode(
 Image decode(
     const CompressedImage& compressed,
     int iterations = 10,
-    int threads = 0);
+    int threads = 0,
+    PostFilter postFilter = PostFilter::None);
 
 // Computes Peak Signal-to-Noise Ratio (dB) across all channels over the
 // overlapping top-left region.
@@ -73,9 +93,11 @@ double computePsnr(const Image& original, const Image& reconstructed);
 
 // Saves a compressed image as quantized bit-packed .fic v4 when eligible,
 // otherwise falls back to v1 (grayscale), v2 (RGB), or v3 (YCbCr 4:2:0).
+// Quadtree images are saved as v5, which stores what encode() returned losslessly.
 bool saveCompressed(const CompressedImage& data, const std::string& path, std::string* errorOut = nullptr);
 
-// Loads .fic v1 (grayscale), v2 (RGB), v3 (explicit ColorSpace), and v4 (bit-packed quantized).
+// Loads .fic v1 (grayscale), v2 (RGB), v3 (explicit ColorSpace), v4 (bit-packed
+// quantized), and v5 (quadtree).
 bool loadCompressed(const std::string& path, CompressedImage& out, std::string* errorOut = nullptr);
 
 } // namespace fic

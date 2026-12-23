@@ -97,6 +97,16 @@ struct RangeMatch {
     float scale = 0.0f;
 };
 
+// Gathers a range block so that comparing it with an unrotated domain is the same as
+// comparing the block with the domain in symmetry `sym`. Decoding places domain pixel
+// (x, y) at applySymmetry(x, y), so one stored domain can serve all symmetries.
+void orientRange(const float* src, int sym, int r, float* dst) noexcept;
+
+// Compares one oriented range block with the 16 domains of one panel, updating `best`.
+void searchPanelRow(
+    const CompactDomainPool& pool, int panel, const float* row, std::uint8_t symmetry, float maxScale,
+    RangeMatch& best) noexcept;
+
 // Exhaustively searches the pool for `count` centered range blocks (contiguous,
 // blockLen floats each). Works for plain and classified pools. `scratch` is
 // reusable storage. Returns false if cancelled.

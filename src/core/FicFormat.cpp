@@ -1,4 +1,6 @@
 #include "core/Codec.h"
+#include "core/Quadtree.h"
+#include "core/Quantizer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,6 +18,15 @@
 namespace fic {
 namespace {
 
+using detail::kOffsetBits;
+using detail::kOffsetMaxIndex;
+using detail::kScaleBits;
+using detail::kScaleMaxIndex;
+using detail::kScaleQuantRange;
+using detail::kSymBits;
+using detail::dequantizeScale;
+using detail::quantizeScale;
+
 constexpr char kMagic[4] = {'F', 'I', 'C', '1'};
 
 std::filesystem::path pathFromUtf8(const std::string& utf8Path) {
@@ -26,14 +37,10 @@ constexpr std::uint32_t kFormatVersionV1 = 1;
 constexpr std::uint32_t kFormatVersionV2 = 2;
 constexpr std::uint32_t kFormatVersionV3 = 3;
 constexpr std::uint32_t kFormatVersionV4 = 4; // Quantized bit-packed transforms
+constexpr std::uint32_t kFormatVersionV5 = 5; // Quadtree partition, constant blocks without domain
 constexpr std::size_t kTransformSerializedBytes =
     sizeof(std::uint16_t) * 2 + sizeof(std::uint8_t) + sizeof(float) * 2;
-constexpr int kSymBits = 3;
-constexpr int kScaleBits = 6;       // 63 symmetric levels in [-0.99, +0.99], index 31 == 0.0
-constexpr int kScaleMaxIndex = 62;
-constexpr float kScaleQuantRange = 0.99f;
-constexpr int kOffsetBits = 8;      // 256 levels in [-255.0, +510.0]
-constexpr int kOffsetMaxIndex = 255;
+// .fic v4 offsets: 256 levels in [-255.0, +510.0]
 constexpr float kOffsetQuantMin = -255.0f;
 constexpr float kOffsetQuantMax = 510.0f;
 
@@ -112,22 +119,6 @@ private:
     int m_bitPos = 0;
 };
 
-std::uint32_t quantizeScale(float scale) noexcept {
-    if (!std::isfinite(scale)) {
-        return static_cast<std::uint32_t>(kScaleMaxIndex / 2); // 0.0
-    }
-    const float clamped = std::clamp(scale, -kScaleQuantRange, kScaleQuantRange);
-    const float norm = (clamped + kScaleQuantRange) / (2.0f * kScaleQuantRange);
-    return static_cast<std::uint32_t>(std::clamp(std::lround(norm * kScaleMaxIndex), 0L, static_cast<long>(kScaleMaxIndex)));
-}
-
-float dequantizeScale(std::uint32_t q) noexcept {
-    if (q > static_cast<std::uint32_t>(kScaleMaxIndex)) {
-        q = static_cast<std::uint32_t>(kScaleMaxIndex);
-    }
-    return -kScaleQuantRange + static_cast<float>(q) * (2.0f * kScaleQuantRange / static_cast<float>(kScaleMaxIndex));
-}
-
 std::uint32_t quantizeOffset(float offset) noexcept {
     if (!std::isfinite(offset)) {
         return 0;
@@ -179,7 +170,7 @@ std::optional<std::size_t> computeV4PayloadBytes(const CompressedImage& data) no
 }
 
 bool canEncodeAsV4(const CompressedImage& data) noexcept {
-    if (!data.hasValidHeader()) {
+    if (!data.hasValidHeader() || data.partition != PartitionMode::Uniform) {
         return false;
     }
     for (int c = 0; c < data.channelCount(); ++c) {
@@ -193,6 +184,112 @@ bool canEncodeAsV4(const CompressedImage& data) noexcept {
                 || t.offset > kOffsetQuantMax) {
                 return false;
             }
+        }
+    }
+    return true;
+}
+
+// Bits of a v5 domain coordinate for blocks of side `size`.
+int domainIndexBits(int planeSize, int size, int step) noexcept {
+    return bitWidthForMax(static_cast<std::uint32_t>((planeSize - size * 2) / step));
+}
+
+struct BitCounter {
+    std::uint64_t bits = 0;
+    void writeBits(int, int count) noexcept { bits += static_cast<std::uint64_t>(count); }
+};
+
+// Writes the v5 bitstream of every channel to `sink`. Each cell that may stay whole
+// has a bit telling whether it splits. A block is its scale, then its domain and
+// symmetry unless the scale is 0, then its offset. Returns false if some transform
+// cannot be represented. Requires valid block levels.
+template <typename Sink>
+bool writeV5Payload(const CompressedImage& data, Sink& sink) {
+    for (int c = 0; c < data.channelCount(); ++c) {
+        const detail::PlaneGeometry g = detail::planeGeometry(data, c);
+        const auto& levels = data.blockLevels[c];
+        std::size_t next = 0;
+        const bool ok = detail::walkQuadtree(
+            g,
+            [&](int, int, int level, bool& valid) {
+                valid = next < levels.size();
+                const bool splits = valid && levels[next] < level;
+                sink.writeBits(splits ? 1 : 0, 1);
+                return splits;
+            },
+            [&](int, int, int level) {
+                if (next >= levels.size()) {
+                    return false;
+                }
+                const BlockTransform& t = data.channels[c][next++];
+                const int size = g.rangeSize << level;
+                const int step = detail::quadtreeDomainStep(data.domainStep, level);
+                if (t.domainX % step != 0 || t.domainY % step != 0 || !(std::fabs(t.scale) <= kScaleQuantRange)
+                    || !std::isfinite(t.offset)) {
+                    return false;
+                }
+                const std::uint32_t qScale = quantizeScale(t.scale);
+                sink.writeBits(static_cast<int>(qScale), kScaleBits);
+                if (qScale != detail::kScaleZeroIndex) {
+                    sink.writeBits(t.domainX / step, domainIndexBits(g.width, size, step));
+                    sink.writeBits(t.domainY / step, domainIndexBits(g.height, size, step));
+                    sink.writeBits(t.symmetry & 7, kSymBits);
+                }
+                sink.writeBits(
+                    static_cast<int>(detail::quantizeAdaptiveOffset(t.offset, dequantizeScale(qScale))), kOffsetBits);
+                return true;
+            });
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Reads what writeV5Payload wrote into data.channels and data.blockLevels.
+bool readV5Payload(BitReader& in, CompressedImage& data) {
+    for (int c = 0; c < data.channelCount(); ++c) {
+        const detail::PlaneGeometry g = detail::planeGeometry(data, c);
+        const bool ok = detail::walkQuadtree(
+            g,
+            [&](int, int, int, bool& valid) {
+                std::uint32_t bit = 0;
+                valid = in.readBits(1, bit);
+                return bit != 0;
+            },
+            [&](int, int, int level) {
+                const int size = g.rangeSize << level;
+                const int step = detail::quadtreeDomainStep(data.domainStep, level);
+                std::uint32_t qScale = 0, qx = 0, qy = 0, qSym = 0, qOffset = 0;
+                if (!in.readBits(kScaleBits, qScale) || qScale > static_cast<std::uint32_t>(kScaleMaxIndex)) {
+                    return false;
+                }
+                if (qScale != detail::kScaleZeroIndex
+                    && (!in.readBits(domainIndexBits(g.width, size, step), qx)
+                        || !in.readBits(domainIndexBits(g.height, size, step), qy)
+                        || !in.readBits(kSymBits, qSym))) {
+                    return false;
+                }
+                const std::uint64_t dx = std::uint64_t{qx} * static_cast<std::uint32_t>(step);
+                const std::uint64_t dy = std::uint64_t{qy} * static_cast<std::uint32_t>(step);
+                if (!in.readBits(kOffsetBits, qOffset)
+                    || dx > static_cast<std::uint64_t>(g.width - size * 2)
+                    || dy > static_cast<std::uint64_t>(g.height - size * 2)
+                    || std::max(dx, dy) > std::numeric_limits<std::uint16_t>::max()) {
+                    return false;
+                }
+                BlockTransform t;
+                t.domainX = static_cast<std::uint16_t>(dx);
+                t.domainY = static_cast<std::uint16_t>(dy);
+                t.symmetry = static_cast<std::uint8_t>(qSym);
+                t.scale = dequantizeScale(qScale);
+                t.offset = detail::dequantizeAdaptiveOffset(qOffset, t.scale);
+                data.channels[c].push_back(t);
+                data.blockLevels[c].push_back(static_cast<std::uint8_t>(level));
+                return true;
+            });
+        if (!ok) {
+            return false;
         }
     }
     return true;
@@ -280,6 +377,15 @@ std::size_t serializedSizeBytes(const CompressedImage& data) noexcept {
 
     // Common header: magic (4) + version/width/height/range/domain/step (6 * 4 = 24)
     std::size_t bytes = sizeof(kMagic) + 6 * sizeof(std::uint32_t);
+    if (data.partition == PartitionMode::Quadtree) {
+        BitCounter counter;
+        if (!writeV5Payload(data, counter)) {
+            return 0;
+        }
+        // v5 adds colorSpace (1) + channelCount (4) + maxRangeSize (4) + bitstream
+        return bytes + sizeof(std::uint8_t) + 2 * sizeof(std::uint32_t)
+            + static_cast<std::size_t>((counter.bits + 7) / 8);
+    }
     if (canEncodeAsV4(data)) {
         const auto payloadBytes = computeV4PayloadBytes(data);
         if (!payloadBytes.has_value()) {
@@ -310,6 +416,13 @@ bool saveCompressed(const CompressedImage& data, const std::string& path, std::s
         return false;
     }
 
+    const bool useV5 = data.partition == PartitionMode::Quadtree;
+    BitWriter v5Payload;
+    if (useV5 && !writeV5Payload(data, v5Payload)) {
+        if (errorOut) *errorOut = "Quadtree transforms cannot be represented in the .fic format.";
+        return false;
+    }
+
     std::ofstream out(pathFromUtf8(path), std::ios::binary);
     if (!out) {
         if (errorOut) *errorOut = "Failed to open file for writing: " + path;
@@ -324,7 +437,9 @@ bool saveCompressed(const CompressedImage& data, const std::string& path, std::s
     const bool useV4 = canEncodeAsV4(data) && computeV4PayloadBytes(data).has_value();
     const bool isSingleChannel = (data.channelCount() == 1);
     const bool isRgb = (data.channelCount() == 3 && data.colorSpace == ColorSpace::Rgb);
-    const std::uint32_t version = useV4
+    const std::uint32_t version = useV5
+        ? kFormatVersionV5
+        : useV4
         ? kFormatVersionV4
         : (isSingleChannel ? kFormatVersionV1 : (isRgb ? kFormatVersionV2 : kFormatVersionV3));
 
@@ -336,7 +451,14 @@ bool saveCompressed(const CompressedImage& data, const std::string& path, std::s
         && writePod(out, domainSize)
         && writePod(out, domainStep);
 
-    if (ok && useV4) {
+    if (ok && useV5) {
+        const std::vector<std::uint8_t> payload = v5Payload.finish();
+        ok = writePod(out, static_cast<std::uint8_t>(data.colorSpace))
+            && writePod(out, static_cast<std::uint32_t>(data.channelCount()))
+            && writePod(out, static_cast<std::uint32_t>(data.maxRangeSize));
+        out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+        ok = ok && static_cast<bool>(out);
+    } else if (ok && useV4) {
         const auto csByte = static_cast<std::uint8_t>(data.colorSpace);
         const auto channelCount = static_cast<std::uint32_t>(data.channelCount());
         ok = writePod(out, csByte) && writePod(out, channelCount);
@@ -459,7 +581,8 @@ bool loadCompressed(const std::string& path, CompressedImage& out, std::string* 
         if (ok) {
             loaded.channels.push_back(std::move(transforms));
         }
-    } else if (version == kFormatVersionV2 || version == kFormatVersionV3 || version == kFormatVersionV4) {
+    } else if (version == kFormatVersionV2 || version == kFormatVersionV3 || version == kFormatVersionV4
+        || version == kFormatVersionV5) {
         std::uint32_t channelCount = 0;
         if (version == kFormatVersionV2) {
             ok = readPod(in, channelCount) && (channelCount == 1 || channelCount == 3);
@@ -486,7 +609,35 @@ bool loadCompressed(const std::string& path, CompressedImage& out, std::string* 
             }
         }
 
-        if (ok && version == kFormatVersionV4) {
+        if (ok && version == kFormatVersionV5) {
+            std::uint32_t maxRangeSize = 0;
+            ok = readPod(in, maxRangeSize) && maxRangeSize <= static_cast<std::uint32_t>(kMaxRangeSize)
+                && detail::quadtreeMaxLevel(loaded.rangeSize, static_cast<int>(maxRangeSize)) >= 0;
+            if (ok) {
+                loaded.partition = PartitionMode::Quadtree;
+                loaded.maxRangeSize = static_cast<int>(maxRangeSize);
+                loaded.channels.resize(channelCount);
+                loaded.blockLevels.resize(channelCount);
+
+                // No partition needs more than this many bytes, so ignore anything beyond.
+                std::uint64_t maxBytes = 0;
+                for (int c = 0; c < loaded.channelCount(); ++c) {
+                    maxBytes += static_cast<std::uint64_t>(loaded.expectedBlocksForChannel(c)) * 8u;
+                }
+                const std::streampos curPos = in.tellg();
+                in.seekg(0, std::ios::end);
+                const std::streampos endPos = in.tellg();
+                ok = curPos >= 0 && endPos >= curPos;
+                if (ok) {
+                    in.seekg(curPos);
+                    std::vector<std::uint8_t> payload(static_cast<std::size_t>(
+                        std::min(maxBytes, static_cast<std::uint64_t>(endPos - curPos))));
+                    in.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+                    BitReader reader(payload);
+                    ok = static_cast<bool>(in) && readV5Payload(reader, loaded);
+                }
+            }
+        } else if (ok && version == kFormatVersionV4) {
             loaded.channels.resize(channelCount);
             const auto expectedPayloadOpt = computeV4PayloadBytes(loaded);
             const std::streampos curPos = in.tellg();

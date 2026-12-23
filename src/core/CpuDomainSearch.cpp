@@ -57,29 +57,42 @@ inline void takeBestLane(
 
 // Lane-wise loops have no float reduction, so compilers can vectorize them
 // (SSE2, NEON, ...) without -ffast-math.
+void searchRowPortable(const PanelView& p, const SearchRow& searchRow, int blockLen, float maxScale) noexcept {
+    const float* row = searchRow.pixels;
+    float dot[kPanelLanes] = {};
+    for (int k = 0; k < blockLen; ++k) {
+        const float rv = row[k];
+        const float* d = p.pixels + static_cast<std::size_t>(k) * kPanelLanes;
+        for (int l = 0; l < kPanelLanes; ++l) {
+            dot[l] += rv * d[l];
+        }
+    }
+    float scales[kPanelLanes];
+    float scores[kPanelLanes];
+    for (int l = 0; l < kPanelLanes; ++l) {
+        float sc = dot[l] * p.invNormSq[l];
+        sc = sc < -maxScale ? -maxScale : sc;
+        sc = sc > maxScale ? maxScale : sc;
+        scales[l] = sc;
+        scores[l] = sc * (sc * p.normSq[l] - 2.0f * dot[l]);
+    }
+    takeBestLane(scores, scales, kPanelLanes, p.firstDomain, searchRow.symmetry, *searchRow.best);
+}
+
 void searchPanelPortable(
     const PanelView& p, const SearchRow* rows, int blockLen, float maxScale) noexcept {
     for (int s = 0; s < kRowGroup; ++s) {
-        const float* row = rows[s].pixels;
-        float dot[kPanelLanes] = {};
-        for (int k = 0; k < blockLen; ++k) {
-            const float rv = row[k];
-            const float* d = p.pixels + static_cast<std::size_t>(k) * kPanelLanes;
-            for (int l = 0; l < kPanelLanes; ++l) {
-                dot[l] += rv * d[l];
-            }
-        }
-        float scales[kPanelLanes];
-        float scores[kPanelLanes];
-        for (int l = 0; l < kPanelLanes; ++l) {
-            float sc = dot[l] * p.invNormSq[l];
-            sc = sc < -maxScale ? -maxScale : sc;
-            sc = sc > maxScale ? maxScale : sc;
-            scales[l] = sc;
-            scores[l] = sc * (sc * p.normSq[l] - 2.0f * dot[l]);
-        }
-        takeBestLane(scores, scales, kPanelLanes, p.firstDomain, rows[s].symmetry, *rows[s].best);
+        searchRowPortable(p, rows[s], blockLen, maxScale);
     }
+}
+
+PanelView viewPanel(const CompactDomainPool& pool, int panel) noexcept {
+    const std::size_t lane0 = static_cast<std::size_t>(panel) * kPanelLanes;
+    return {
+        pool.pixels.data() + lane0 * pool.blockLen,
+        pool.normSq.data() + lane0,
+        pool.invNormSq.data() + lane0,
+        panel * kPanelLanes};
 }
 
 #if FIC_X86_RUNTIME_AVX2
@@ -160,30 +173,12 @@ bool searchPanels(
         if (cancelFlag && (panel & 63) == 0 && cancelFlag->load(std::memory_order_relaxed)) {
             return false;
         }
-        const std::size_t lane0 = static_cast<std::size_t>(panel) * kPanelLanes;
-        const PanelView view{
-            pool.pixels.data() + lane0 * pool.blockLen,
-            pool.normSq.data() + lane0,
-            pool.invNormSq.data() + lane0,
-            panel * kPanelLanes};
+        const PanelView view = viewPanel(pool, panel);
         for (std::size_t i = 0; i < rows.size(); i += kRowGroup) {
             kernel(view, rows.data() + i, pool.blockLen, maxScale);
         }
     }
     return true;
-}
-
-// Decoding places domain pixel (x, y) at applySymmetry(x, y), so gathering the
-// range block through the same map lets one stored domain serve all symmetries.
-void orientRange(const float* src, int sym, int r, float* dst) noexcept {
-    for (int y = 0; y < r; ++y) {
-        for (int x = 0; x < r; ++x) {
-            int ox = 0;
-            int oy = 0;
-            applySymmetry(sym, x, y, r, ox, oy);
-            dst[y * r + x] = src[oy * r + ox];
-        }
-    }
 }
 
 // Quadrant indices (y * 2 + x) from darkest to brightest.
@@ -328,6 +323,23 @@ void resolveSymmetries(const CompactDomainPool& pool, RangeMatch* out, int count
 }
 
 } // namespace
+
+void orientRange(const float* src, int sym, int r, float* dst) noexcept {
+    for (int y = 0; y < r; ++y) {
+        for (int x = 0; x < r; ++x) {
+            int ox = 0;
+            int oy = 0;
+            applySymmetry(sym, x, y, r, ox, oy);
+            dst[y * r + x] = src[oy * r + ox];
+        }
+    }
+}
+
+void searchPanelRow(
+    const CompactDomainPool& pool, int panel, const float* row, std::uint8_t symmetry, float maxScale,
+    RangeMatch& best) noexcept {
+    searchRowPortable(viewPanel(pool, panel), {row, &best, symmetry}, pool.blockLen, maxScale);
+}
 
 SimdLevel detectSimdLevel() noexcept {
 #if FIC_X86_RUNTIME_AVX2

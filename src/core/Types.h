@@ -87,6 +87,17 @@ enum class SearchStrategy : std::uint8_t {
     NormPruned = 1,
     FisherClass = 2,
     QuadrantClass = 3, // "fast": canonical 3-class quadrant search with one near-tie ordering
+    KdTree = 4,        // Approximate nearest neighbors in feature space
+};
+
+enum class PartitionMode : std::uint8_t {
+    Uniform = 0,  // Every range block has size rangeSize
+    Quadtree = 1, // Sizes rangeSize, 2 * rangeSize, ... maxRangeSize; CPU only, saved as .fic v5
+};
+
+enum class PostFilter : std::uint8_t {
+    None = 0,
+    Deblock = 1, // Smooth seams between range blocks after decoding
 };
 
 struct CompressionParams {
@@ -97,6 +108,9 @@ struct CompressionParams {
     ColorSpace colorSpace = ColorSpace::Rgb; // Used for 3-channel inputs; ignored for 1-channel
     ComputeBackend backend = ComputeBackend::Auto; // Auto selects best detected platform backend
     SearchStrategy searchStrategy = SearchStrategy::Exhaustive; // Domain pool classification/search strategy
+    PartitionMode partition = PartitionMode::Uniform;
+    int maxRangeSize = 16;         // Quadtree only: largest block, rangeSize times a power of 2
+    float quadtreeTolerance = 8.0f; // Quadtree only: split blocks whose RMS error exceeds this
 };
 
 // Codec-wide geometry limits, enforced identically by encode, save, load, and
@@ -133,6 +147,11 @@ struct CompressedImage {
     ComputeBackend backendUsed = ComputeBackend::Cpu; // Backend that actually completed encoding
     SearchStrategy searchStrategyUsed = SearchStrategy::Exhaustive; // Runtime-only metadata (not serialized in .fic v1-v4)
     std::vector<std::vector<BlockTransform>> channels;
+    PartitionMode partition = PartitionMode::Uniform;
+    // Quadtree only (see core/Quadtree.h). Block i of channel c has size
+    // rangeSize << blockLevels[c][i]; the levels in order determine all positions.
+    int maxRangeSize = 0;
+    std::vector<std::vector<std::uint8_t>> blockLevels;
 
     [[nodiscard]] int channelCount() const noexcept {
         return static_cast<int>(channels.size());
@@ -201,18 +220,36 @@ struct CompressedImage {
                 return false;
             }
         }
+        if (partition == PartitionMode::Quadtree
+            && (blockLevels.size() != channels.size() || maxRangeSize > kMaxRangeSize
+                || maxRangeSize < rangeSize || maxRangeSize % rangeSize != 0
+                || ((maxRangeSize / rangeSize) & (maxRangeSize / rangeSize - 1)) != 0)) {
+            return false;
+        }
         for (int c = 0; c < channelCount(); ++c) {
             const std::size_t expected = expectedBlocksForChannel(c);
-            if (expected == 0 || channels[c].size() != expected) {
+            if (expected == 0) {
+                return false;
+            }
+            if (partition == PartitionMode::Uniform) {
+                if (channels[c].size() != expected) {
+                    return false;
+                }
+            } else if (channels[c].empty() || channels[c].size() > expected
+                || blockLevels[c].size() != channels[c].size()) {
                 return false;
             }
         }
         return true;
     }
 
+    // O(totalBlocks) check that the levels of a quadtree image tile every plane and
+    // that all domains fit. Requires a valid header.
+    [[nodiscard]] bool hasValidPartition() const noexcept;
+
     // Full O(totalBlocks) check including domain coordinates, symmetry, and finite floats.
     [[nodiscard]] bool hasValidShape() const noexcept {
-        if (!hasValidHeader()) {
+        if (!hasValidHeader() || (partition == PartitionMode::Quadtree && !hasValidPartition())) {
             return false;
         }
         for (int c = 0; c < channelCount(); ++c) {

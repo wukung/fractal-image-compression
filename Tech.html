@@ -95,6 +95,33 @@ th { color:var(--muted); white-space:nowrap; }
 <li><a href="#t10-verification">驗證</a></li>
 </ul>
 </li>
+<li><a href="#t11">T11 kd-tree 搜尋</a>
+<ul>
+<li><a href="#t11-problem">問題</a></li>
+<li><a href="#t11-method">作法</a></li>
+<li><a href="#t11-results">結果</a></li>
+<li><a href="#t11-decisions">決策</a></li>
+<li><a href="#t11-verification">驗證</a></li>
+</ul>
+</li>
+<li><a href="#t12">T12 Quadtree 分割</a>
+<ul>
+<li><a href="#t12-problem">問題</a></li>
+<li><a href="#t12-method">作法</a></li>
+<li><a href="#t12-results">結果</a></li>
+<li><a href="#t12-decisions">決策</a></li>
+<li><a href="#t12-verification">驗證</a></li>
+</ul>
+</li>
+<li><a href="#t13">T13 去塊濾波</a>
+<ul>
+<li><a href="#t13-problem">問題</a></li>
+<li><a href="#t13-method">作法</a></li>
+<li><a href="#t13-results">結果</a></li>
+<li><a href="#t13-decisions">決策</a></li>
+<li><a href="#t13-verification">驗證</a></li>
+</ul>
+</li>
 <li><a href="#issues">已知問題</a></li>
 <li><a href="#options">演算法選項</a></li>
 <li><a href="#history">歷程</a></li>
@@ -119,6 +146,9 @@ th { color:var(--muted); white-space:nowrap; }
 <tr><td><a href="#t8">T8</a></td><td>可插拔搜尋策略（<code>IDomainSearcher</code>）</td><td class="done">完成</td><td>新增 <code>norm-pruned</code>（精確）與 <code>fisher</code>（啟發式），CLI 用 <code>--search</code> 選擇</td></tr>
 <tr><td><a href="#t9">T9</a></td><td>所有分支合併回 <code>main</code></td><td class="done">完成</td><td>兩套搜尋選項統一成 <code>SearchStrategy</code>，保留雙方的效能與修正</td></tr>
 <tr><td><a href="#t10">T10</a></td><td>架構整理：搜尋介面與 <code>Codec.cpp</code> 拆分</td><td class="done">完成</td><td>加一種策略只需一個類別與一列註冊；<code>norm-pruned</code> 與 <code>fisher</code> 快約 2 倍</td></tr>
+<tr><td><a href="#t11">T11</a></td><td>搜尋模組：kd-tree 最近鄰</td><td class="done">完成</td><td>boat 4 / 1：比 <code>fast</code> 快 3.4 倍，PSNR 低 0.21 dB</td></tr>
+<tr><td><a href="#t12">T12</a></td><td>分割模組：quadtree 與 <code>.fic</code> v5</td><td class="done">完成</td><td>相近 bitrate 下，PSNR 比固定大小高 1.2 至 1.6 dB</td></tr>
+<tr><td><a href="#t13">T13</a></td><td>後處理模組：去塊濾波</td><td class="done">完成</td><td>7 張圖平均 +0.06 至 +0.14 dB，接縫較不明顯</td></tr>
 </tbody></table></div>
 
 <h2 id="t1">T1　CPU 搜尋重寫（2026-12-22）</h2>
@@ -377,6 +407,132 @@ th { color:var(--muted); white-space:nowrap; }
 <li>Claude Opus 5.5 headless review：搬移的程式逐段比對無誤，停止條件確認為精確，沒有 Medium 以上的問題。依建議補強兩個測試：重排時逐欄檢查；在應被略過的 domain 埋入「一比就會贏」的假資料，證明搜尋真的提早停止。</li>
 </ul>
 
+<h2 id="t11">T11　搜尋模組：kd-tree 最近鄰（2026-12-23）</h2>
+<p>來源：D. Saupe，<a href="https://uni-konstanz.de/mmsp/fractal2/html/Publi/Saup95a.html">Accelerating Fractal Image Compression by Multi-Dimensional Nearest Neighbor Search</a>（DCC 1995）。使用：<code>--search kd-tree</code>，GUI 的 Search 選單。</p>
+<h3 id="t11-problem">問題</h3>
+<p>既有策略的工作量都與 domain 數成正比。step 由 4 降到 1，domain 變為約 16 倍，時間也跟著變為約 15 倍。</p>
+<h3 id="t11-method">作法</h3>
+<ul>
+<li>誤差只取決於兩個去均值、單位長度向量的距離，所以「最佳 domain」就是最近鄰。</li>
+<li>每個 block 投影到最多 4×4 格的平均值，成為最多 16 維的特徵。投影後的距離不會大於原距離，可以當作下界。</li>
+<li>domain 依特徵建成 kd-tree。每個葉節點剛好是一個 16 個 domain 的 SIMD panel，直接沿用既有 kernel。</li>
+<li>每個 range 以 8 種 symmetry 與正負號共 16 個查詢，共用一個優先佇列，先看下界最低的節點。下界不低於目前最佳值就停止，或看完 128 個葉節點為止。</li>
+</ul>
+<h3 id="t11-results">結果</h3>
+<p>M1 Pro、10 threads，boat 512² 灰階，3 次的中位數。</p>
+<div class="scroll"><table>
+<thead><tr><th>range / step</th><th>策略</th><th class="n">encode</th><th class="n">PSNR</th></tr></thead>
+<tbody>
+<tr><td>4 / 4</td><td>norm-pruned（等同全搜）</td><td class="n">429 ms</td><td class="n">35.30 dB</td></tr>
+<tr><td>4 / 4</td><td>fast</td><td class="n">130 ms</td><td class="n">35.24 dB</td></tr>
+<tr><td>4 / 4</td><td>fisher</td><td class="n">69 ms</td><td class="n">34.99 dB</td></tr>
+<tr><td>4 / 4</td><td>kd-tree</td><td class="n">269 ms</td><td class="n">35.18 dB</td></tr>
+<tr><td>4 / 1</td><td>norm-pruned（等同全搜）</td><td class="n">6,439 ms</td><td class="n">36.87 dB</td></tr>
+<tr><td>4 / 1</td><td>fast</td><td class="n">2,031 ms</td><td class="n">36.83 dB</td></tr>
+<tr><td>4 / 1</td><td>fisher</td><td class="n">1,052 ms</td><td class="n">36.62 dB</td></tr>
+<tr><td>4 / 1</td><td>kd-tree</td><td class="n">595 ms</td><td class="n">36.62 dB</td></tr>
+<tr><td>8 / 2</td><td>norm-pruned（等同全搜）</td><td class="n">1,315 ms</td><td class="n">28.94 dB</td></tr>
+<tr><td>8 / 2</td><td>fast</td><td class="n">388 ms</td><td class="n">28.89 dB</td></tr>
+<tr><td>8 / 2</td><td>fisher</td><td class="n">210 ms</td><td class="n">28.71 dB</td></tr>
+<tr><td>8 / 2</td><td>kd-tree</td><td class="n">143 ms</td><td class="n">28.83 dB</td></tr>
+</tbody></table></div>
+<p>domain 越密越划算。4 / 4 時 <code>fast</code> 又快又好，不建議用 kd-tree。</p>
+<h3 id="t11-decisions">決策</h3>
+<div class="scroll"><table>
+<thead><tr><th>決策</th><th>理由與代價</th></tr></thead>
+<tbody>
+<tr><td>葉節點上限為 128</td><td>試過 8 至 128。64 個時 boat 4 / 1 由 0.63 s 降到 0.45 s（調參時各跑一次），但 PSNR 再低 0.19 dB。</td></tr>
+<tr><td>依下界排序，不依節點中心距離</td><td>混入中心距離後單次較快，但相同時間下品質都較差，已否決。</td></tr>
+<tr><td>pool 只用記憶體預算的 1/4</td><td>建樹與重排時還需要特徵、節點與第二份 pool。代價是大圖較早回報記憶體不足。</td></tr>
+</tbody></table></div>
+<h3 id="t11-verification">驗證</h3>
+<ul>
+<li>不限葉節點時，誤差與全搜相同，涵蓋 range 2 至 32 與兩種 scale 上限。這同時驗證了下界的正確性。</li>
+<li>另測試取消、全平坦影像，以及有上限時的結果不優於全搜。</li>
+</ul>
+
+<h2 id="t12">T12　分割模組：quadtree 與 <code>.fic</code> v5（2026-12-23）</h2>
+<p>來源：Y. Fisher 的 quadtree 分割，說明見 <a href="https://sfu.ca/~rpyke/335/projects/andrew/report/report.html">SFU 課程報告</a>；RD 取捨參考 <a href="https://www.uni-konstanz.de/mmsp/fractal2/pdf/SRHGM98.pdf.lic">SRHGM98</a>。使用：<code>--partition quadtree</code>、<code>--max-range</code>、<code>--tolerance</code>，GUI 的 Partition、Max Range、Tolerance。</p>
+<h3 id="t12-problem">問題</h3>
+<p>固定大小的 block 在平坦處浪費位元，在細節處又不夠小。4×4 約 1.9 bpp，8×8 掉到 28.6 dB，中間沒有選擇。</p>
+<h3 id="t12-method">作法</h3>
+<ul>
+<li>由最大的 block 開始搜尋。RMS 誤差超過容許值就切成 4 塊，直到 range size 為止。</li>
+<li>超出影像邊界，或 domain 放不下的 block 一定切開，不佔位元。</li>
+<li>domain step 隨 block 大小等比放大，大 block 的索引位元較少。</li>
+<li>v5 格式：每個可切可不切的節點用 1 bit。scale 為 0 的 block 不存 domain 與 symmetry。offset 的 256 階只涵蓋該 scale 可能出現的範圍，比 v4 精細。</li>
+<li>encoder 回傳量化後的值，並依量化後的 scale 重算 offset。記憶體內的結果與存檔再讀回完全相同。</li>
+</ul>
+<h3 id="t12-results">結果</h3>
+<p>M1 Pro、10 threads，CPU 全搜，3 次的中位數。未註明者 step 為 4，quadtree 為 4 至 16。uniform 的 PSNR 未含 v4 量化損失，quadtree 已包含。標 * 者只跑一次。</p>
+<div class="scroll"><table>
+<thead><tr><th>影像</th><th>設定</th><th class="n">bpp</th><th class="n">encode</th><th class="n">PSNR</th></tr></thead>
+<tbody>
+<tr><td>boat</td><td>uniform 4</td><td class="n">1.94</td><td class="n">636 ms</td><td class="n">35.30 dB</td></tr>
+<tr><td>boat</td><td>quadtree，tolerance 5</td><td class="n">1.26</td><td class="n">485 ms</td><td class="n">34.24 dB</td></tr>
+<tr><td>boat</td><td>quadtree，tolerance 8</td><td class="n">0.81</td><td class="n">299 ms</td><td class="n">32.48 dB</td></tr>
+<tr><td>boat</td><td>quadtree，tolerance 12</td><td class="n">0.51</td><td class="n">185 ms</td><td class="n">30.18 dB</td></tr>
+<tr><td>boat</td><td>uniform 8，step 2 *</td><td class="n">0.52</td><td class="n">1,842 ms</td><td class="n">28.94 dB</td></tr>
+<tr><td>boat</td><td>uniform 8</td><td class="n">0.49</td><td class="n">436 ms</td><td class="n">28.61 dB</td></tr>
+<tr><td>lena RGB</td><td>uniform 4</td><td class="n">5.81</td><td class="n">1,911 ms</td><td class="n">37.43 dB</td></tr>
+<tr><td>lena RGB</td><td>quadtree，tolerance 5</td><td class="n">2.61</td><td class="n">984 ms</td><td class="n">35.30 dB</td></tr>
+<tr><td>lena RGB</td><td>quadtree，tolerance 8</td><td class="n">1.57</td><td class="n">578 ms</td><td class="n">33.35 dB</td></tr>
+<tr><td>lena RGB</td><td>uniform 8，step 2 *</td><td class="n">1.55</td><td class="n">5,308 ms</td><td class="n">31.77 dB</td></tr>
+<tr><td>lena RGB</td><td>uniform 8</td><td class="n">1.45</td><td class="n">1,321 ms</td><td class="n">31.40 dB</td></tr>
+</tbody></table></div>
+<p>與 bitrate 相近的 uniform 8、step 2 相比，boat 高 1.24 dB，lena 高 1.58 dB。搭配 kd-tree、tolerance 8 時，boat 為 129 ms、32.45 dB。</p>
+<h3 id="t12-decisions">決策</h3>
+<div class="scroll"><table>
+<thead><tr><th>決策</th><th>理由與代價</th></tr></thead>
+<tbody>
+<tr><td>只用 CPU 實作</td><td>各層的 block 位置不規則，既有 GPU 路徑假設整齊的格子。所有搜尋策略都可搭配。</td></tr>
+<tr><td>新增 v5，不修改 v4</td><td>舊檔與舊行為不變。代價是舊版程式讀不了 v5。</td></tr>
+<tr><td>預設最大 block 為 16</td><td>32 在相同容許值下再省 6% 至 13% 的位元，但 PSNR 低 0.75 至 1.4 dB。</td></tr>
+<tr><td>以固定容許值決定切割，不做 RD 最佳化</td><td>簡單且只需搜尋一次。RD 最佳化可列為後續工作。</td></tr>
+</tbody></table></div>
+<h3 id="t12-verification">驗證</h3>
+<ul>
+<li>5 種搜尋策略 × 4 種影像尺寸與色彩模式：每個像素剛好被覆蓋一次、存讀後逐欄相同、估算大小等於檔案大小、進度遞增。</li>
+<li>截短的檔案全部拒絕。400 個隨機損壞的檔案，不是被拒絕就是能安全解碼。</li>
+</ul>
+
+<h2 id="t13">T13　後處理模組：去塊濾波（2026-12-23）</h2>
+<p>來源：N. K. Giang、D. Saupe，<a href="https://uni-konstanz.de/mmsp/fractal2/html/Publi/GiSa00.html">Adaptive Post-Processing for Fractal Image Compression</a>（ICIP 2000）。採用「沿分割邊界做自適應平滑」的概念，逐像素公式則仿照 H.264，不是論文的原式。使用：<code>--deblock</code>，GUI 的 Deblock。</p>
+<h3 id="t13-problem">問題</h3>
+<p>每個 block 獨立編碼，大 block 之間會出現可見的接縫，quadtree 的 16×16 特別明顯。</p>
+<h3 id="t13-method">作法</h3>
+<ul>
+<li>解碼完成後，沿每條接縫修正兩側各 1 至 2 個像素。迭代本身不受影響，<code>.fic</code> 也不變。</li>
+<li>落差達 40 或單側梯度達 8 時視為真實邊緣，不處理。一般修正量最多 6。</li>
+<li>接縫至少一側為 8×8 以上才處理。兩側都是 8×8 以上且平坦時，改用較寬的濾波。</li>
+</ul>
+<h3 id="t13-results">結果</h3>
+<p>7 張 512² 測試影像的平均 PSNR，<code>fisher</code> 搜尋。</p>
+<div class="scroll"><table>
+<thead><tr><th>設定</th><th class="n">關閉</th><th class="n">開啟</th><th class="n">差異</th></tr></thead>
+<tbody>
+<tr><td>quadtree，tolerance 8</td><td class="n">31.573 dB</td><td class="n">31.664 dB</td><td class="n">+0.091 dB</td></tr>
+<tr><td>quadtree，tolerance 12</td><td class="n">29.743 dB</td><td class="n">29.886 dB</td><td class="n">+0.143 dB</td></tr>
+<tr><td>uniform 8</td><td class="n">27.721 dB</td><td class="n">27.779 dB</td><td class="n">+0.058 dB</td></tr>
+<tr><td>uniform 16</td><td class="n">24.359 dB</td><td class="n">24.453 dB</td><td class="n">+0.094 dB</td></tr>
+</tbody></table></div>
+<p>PSNR 提升不大，主要效益是視覺上的接縫減少。參數就在這 7 張圖上調整，其他影像的增益可能較小。</p>
+<h3 id="t13-decisions">決策</h3>
+<div class="scroll"><table>
+<thead><tr><th>決策</th><th>理由與代價</th></tr></thead>
+<tbody>
+<tr><td>不處理 4×4 之間的接縫</td><td>第一版處理所有接縫，boat uniform 4 因此低了 0.37 dB。小 block 貼近原圖，平滑只會損失細節。因此 <code>--deblock</code> 對 uniform 4 沒有作用。</td></tr>
+<tr><td>預設關閉</td><td>不改變既有輸出，由使用者選擇。</td></tr>
+<tr><td>GUI 切換時立即重畫</td><td>濾波只作用於輸出，不需重新解碼。</td></tr>
+</tbody></table></div>
+<h3 id="t13-verification">驗證</h3>
+<ul>
+<li>平坦影像、大落差、小 block 與 block 內部都不變；小落差會縮小。結果與執行緒數無關。</li>
+<li>以 offscreen 執行實際的 GUI，確認三個模組的選項、停用規則，以及動畫途中切換去塊。</li>
+<li>T11 至 T13 的 core 測試在 ASan、UBSan 與 TSan 下通過。</li>
+<li>Claude Opus 5.5 headless review：沒有 Critical 或 Major。1 個 Medium 已修正：kd-tree 在 range 2 與 3 時，記憶體會達到預算的約 1.5 倍。Minor 也已修正：GUI 反覆切換會累加解碼時間、大 block 的特徵捨入誤差、CLI 默默忽略不適用的選項。第二輪只檢查這些修正，沒有 Medium 以上的問題。</li>
+</ul>
+
 <h2 id="issues">已知問題</h2>
 <p>以下由程式碼分析得出，尚未在對應硬體上量測。</p>
 <div class="scroll"><table>
@@ -386,24 +542,25 @@ th { color:var(--muted); white-space:nowrap; }
 <tr><td>Metal</td><td>r≠4 時走 generic kernel，最內層迴圈每個像素都執行 <code>applySymmetry</code> 的 switch。</td><td>T3</td></tr>
 <tr><td>Metal</td><td>每個 command buffer 至少包 1/4 的 block，高解析度時取消與進度反應遲鈍，也可能觸發 GPU timeout。</td><td>T3</td></tr>
 <tr><td>Accelerate、oneMKL</td><td>先寫出 <code>dotMatrix</code> 再用 scalar 掃描，且每個 tile 都重建 threads。</td><td>T5</td></tr>
-<tr><td>全部</td><td>step 固定時，計算量隨像素數平方成長。T1 與 T4 都只改善常數倍。</td><td>Option 1、3</td></tr>
+<tr><td>全部</td><td>step 固定時，計算量隨像素數平方成長。T1 與 T4 都只改善常數倍；<a href="#t11">T11</a> 可大幅緩解，但只能在 CPU 上執行。</td><td>Option 1、3</td></tr>
 </tbody></table></div>
 
 <h2 id="options">演算法選項</h2>
-<p>用來降低候選數量。Option 2 已採用，其餘尚未決定。</p>
+<p>用來降低候選數量。Option 2 與 3 已採用，Option 1 尚未決定。</p>
 <div class="scroll"><table>
 <thead><tr><th>選項</th><th>已知數據</th><th>取捨</th></tr></thead>
 <tbody>
 <tr><td>Option 1：依解析度加大 <code>domainStep</code></td><td>2048²、r=8，step 8 改 16：PSNR 降 0.76 dB，新版 8.28 s 降為 2.08 s</td><td>改動最小，但品質損失較大</td></tr>
 <tr><td>Option 2：依象限亮度排序分類，只搜同類</td><td>原型搭配舊 kernel：快 1.6–4.1 倍，collage PSNR 降 0.1–0.35 dB</td><td>已採用，與 T1 結合的結果見 <a href="#t4">T4</a></td></tr>
-<tr><td>Option 3：quadtree 分割</td><td>無</td><td>可同時減少 block 數與檔案大小，但須改 <code>.fic</code> 格式</td></tr>
+<tr><td>Option 3：quadtree 分割</td><td>相近 bitrate 下 PSNR 高 1.2 至 1.6 dB</td><td>已採用，見 <a href="#t12">T12</a></td></tr>
 </tbody></table></div>
 
 <h2 id="history">歷程</h2>
 <div class="scroll"><table>
 <thead><tr><th>日期</th><th>Commit</th><th>內容</th></tr></thead>
 <tbody>
-<tr><td>2026-12-23</td><td><code>refactor/architecture</code></td><td>T10：架構整理</td></tr>
+<tr><td>2026-12-23</td><td><code>2212845</code></td><td>T11 至 T13：kd-tree、quadtree、去塊濾波</td></tr>
+<tr><td>2026-12-23</td><td><code>d3f8590</code></td><td>T10：架構整理</td></tr>
 <tr><td>2026-12-23</td><td><code>2f11a20</code></td><td>T9：<code>feature/parallel-decode</code> 合併回 <code>main</code></td></tr>
 <tr><td>2026-12-23</td><td><code>d273510</code></td><td>修正平坦區塊解碼、Metal 反應速度與記憶體安全</td></tr>
 <tr><td>2026-12-23</td><td><code>b3f267a</code></td><td>拆分 <code>Codec.cpp</code> 的平台 backend 與共用 <code>DomainPool</code></td></tr>
