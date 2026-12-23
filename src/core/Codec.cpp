@@ -1,5 +1,6 @@
 #include "core/Codec.h"
 #include "core/ComputeBackend.h"
+#include "core/DomainSearch.h"
 
 #include <algorithm>
 #include <atomic>
@@ -38,7 +39,6 @@ constexpr int kOffsetBits = 8;      // 256 levels in [-255.0, +510.0]
 constexpr int kOffsetMaxIndex = 255;
 constexpr float kOffsetQuantMin = -255.0f;
 constexpr float kOffsetQuantMax = 510.0f;
-constexpr float kVarianceEpsilon = 1e-6f;
 
 int bitWidthForMax(std::uint32_t maxVal) noexcept {
     int bits = 0;
@@ -232,20 +232,7 @@ void downsampleDomain(const GrayImage& img, int dx, int dy, int r, float* dst) n
     }
 }
 
-// Precomputed 1D domain pool to avoid repeating DC/offset math during search.
-// Layout is ready for future SIMD or OpenCL buffer upload.
-struct DomainPool {
-    int blockSize = 0;
-    int blockLen = 0;
-    int entryCount = 0;
-    std::vector<std::uint16_t> domainX;
-    std::vector<std::uint16_t> domainY;
-    std::vector<std::uint8_t> symmetry;
-    std::vector<float> means;          // Size: entryCount
-    std::vector<float> normSq;         // Size: entryCount
-    std::vector<float> centeredPixels; // Contiguous 1D array: entryCount * blockLen
-};
-
+// Precomputed 1D domain pool builder (shared DomainPool definition lives in core/DomainSearch.h).
 DomainPool buildDomainPool(const GrayImage& img, int r, int step) {
     const int d = r * 2;
     const int maxX = img.width - d;
@@ -382,7 +369,10 @@ std::vector<BlockTransform> encodePlane(
     const int gridH = input.height / r;
     const int totalBlocks = gridW * gridH;
 
-    const ComputeBackend activeBackend = resolveBackend(params.backend);
+    const bool usePluggableSearcher = !searchStrategySupportsAcceleratedBackend(params.searchStrategy);
+    const ComputeBackend activeBackend = usePluggableSearcher
+        ? ComputeBackend::Cpu
+        : resolveBackend(params.backend);
 
     // Wrap onProgress with a mutex so concurrent workers invoke it serially
     // and strictly monotonically.
@@ -433,6 +423,14 @@ std::vector<BlockTransform> encodePlane(
         return {};
     }
     const int blockLen = pool.blockLen;
+
+    std::unique_ptr<IDomainSearcher> searcher;
+    if (usePluggableSearcher) {
+        searcher = createDomainSearcher(params.searchStrategy);
+        if (searcher) {
+            searcher->prepare(pool);
+        }
+    }
 
     std::vector<BlockTransform> transforms(totalBlocks);
 
@@ -786,7 +784,7 @@ std::vector<BlockTransform> encodePlane(
             }
 
 #if FIC_X86_RUNTIME_AVX2
-            if (useAvx2 && activeCount == kBatch) {
+            if (!searcher && useAvx2 && activeCount == kBatch) {
                 const float* p0 = batchBuf.data() + static_cast<std::size_t>(activePos[0]) * blockLen;
                 const float* p1 = batchBuf.data() + static_cast<std::size_t>(activePos[1]) * blockLen;
                 const float* p2 = batchBuf.data() + static_cast<std::size_t>(activePos[2]) * blockLen;
@@ -827,6 +825,19 @@ std::vector<BlockTransform> encodePlane(
                     int bestIdx = -1;
                     float bestScale = 0.0f;
 
+                    if (searcher) {
+                        SearchQuery query;
+                        query.rCentered = rCentered;
+                        query.rNormSq = rNormSq;
+                        query.maxScale = maxScale;
+                        query.cancelFlag = cancelFlag;
+                        const SearchMatch match = searcher->search(pool, query);
+                        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                            return;
+                        }
+                        bestIdx = match.domainIndex;
+                        bestScale = match.scale;
+                    } else
 #if FIC_X86_RUNTIME_AVX2
                     if (useAvx2) {
                         bestIdx = searchBestDomainAvx2(
@@ -1417,8 +1428,11 @@ CompressedImage encode(
     const int totalBlocksAll = static_cast<int>(totalBlocksSize);
 
     result.channels.reserve(numChannels);
-    const ComputeBackend requestedResolved = resolveBackend(params.backend);
+    const ComputeBackend requestedResolved = !searchStrategySupportsAcceleratedBackend(params.searchStrategy)
+        ? ComputeBackend::Cpu
+        : resolveBackend(params.backend);
     result.backendUsed = requestedResolved;
+    result.searchStrategyUsed = params.searchStrategy;
     int completedOffset = 0;
     for (int ch = 0; ch < numChannels; ++ch) {
         if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {

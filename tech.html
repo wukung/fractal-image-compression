@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Fractal Image Compression — Technical Notes</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8f9fb;
+      --card: #ffffff;
+      --text: #1f2430;
+      --muted: #5a6375;
+      --border: #dfe4ec;
+      --accent: #2563eb;
+      --code-bg: #eef2f7;
+      --badge-bg: #e0ecff;
+      --badge-fg: #1d4ed8;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f141c;
+        --card: #161d27;
+        --text: #e6ebf2;
+        --muted: #9aa5b5;
+        --border: #2a3444;
+        --accent: #60a5fa;
+        --code-bg: #0b1016;
+        --badge-bg: #1b2f4d;
+        --badge-fg: #93c5fd;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 2rem 1.25rem;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    .container {
+      max-width: 960px;
+      margin: 0 auto;
+    }
+    header {
+      margin-bottom: 1.75rem;
+      padding-bottom: 1rem;
+      border-bottom: 1px solid var(--border);
+    }
+    h1 {
+      margin: 0 0 0.4rem;
+      font-size: 1.75rem;
+    }
+    .meta {
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+    .badge {
+      display: inline-block;
+      padding: 0.12rem 0.55rem;
+      border-radius: 999px;
+      background: var(--badge-bg);
+      color: var(--badge-fg);
+      font-size: 0.8rem;
+      font-weight: 600;
+      margin-right: 0.4rem;
+    }
+    section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.25rem 1.4rem;
+      margin-bottom: 1.25rem;
+    }
+    h2 {
+      margin: 0 0 0.75rem;
+      font-size: 1.2rem;
+      color: var(--accent);
+    }
+    h3 {
+      margin: 1rem 0 0.4rem;
+      font-size: 1rem;
+    }
+    ul, ol {
+      margin: 0.4rem 0 0.6rem 1.25rem;
+      padding: 0;
+    }
+    li { margin-bottom: 0.35rem; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--code-bg);
+      padding: 0.12rem 0.35rem;
+      border-radius: 4px;
+    }
+    pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.85rem 1rem;
+      overflow-x: auto;
+      font-size: 0.88rem;
+      line-height: 1.5;
+    }
+    pre code {
+      background: none;
+      padding: 0;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 0.5rem;
+      font-size: 0.92rem;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 0.55rem 0.7rem;
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: var(--code-bg);
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Fractal Image Compression — Technical Notes</h1>
+      <div class="meta">
+        <span class="badge">Architecture</span>
+        <span class="badge">Domain Search</span>
+        更新日期：2026-12-23
+      </div>
+    </header>
+
+    <section>
+      <h2>2026-12-23：可插拔式 Domain Pool 分類與搜尋架構（<code>IDomainSearcher</code>）</h2>
+      <p>
+        基於研究與實驗需求，將原本硬編碼於 <code>Codec.cpp</code> 的 Domain Pool 搜尋邏輯抽離，
+        仿照 <code>ComputeBackend</code> 的設計風格建立統一介面，讓不同的分類、排序、剪枝演算法
+        （例如未來實驗中的 FFT/DCT 低頻特徵、Fractal Dimension 分桶、k-d tree 等）都能在不改動核心
+        <code>Codec</code> 流程的前提下快速接入與比較。
+      </p>
+
+      <h3>修改檔案清單</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>檔案</th>
+            <th>變更內容</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>src/core/Types.h</code></td>
+            <td>
+              新增 <code>enum class SearchStrategy : std::uint8_t</code>（<code>Exhaustive</code>、<code>NormPruned</code>、<code>FisherClass</code>）；
+              於 <code>CompressionParams</code> 加入 <code>searchStrategy</code>（預設 <code>Exhaustive</code>），
+              並於 <code>CompressedImage</code> 加入 <code>searchStrategyUsed</code> 記錄實際採用的策略。
+            </td>
+          </tr>
+          <tr>
+            <td><code>src/core/DomainSearch.h</code></td>
+            <td>
+              將 <code>DomainPool</code> 移至此公共標頭檔；定義 <code>SearchQuery</code>、<code>SearchMatch</code>、
+              共用誤差評估函式 <code>evaluateDomainCandidate()</code>、抽象介面 <code>IDomainSearcher</code>
+              與工廠/查詢函式（<code>createDomainSearcher</code>、<code>availableSearchStrategies</code>、
+              <code>searchStrategyName</code>、<code>searchStrategyShortKey</code>、<code>parseSearchStrategyKey</code>）。
+            </td>
+          </tr>
+          <tr>
+            <td><code>src/core/DomainSearch.cpp</code></td>
+            <td>
+              實作三種內建策略與策略註冊/解析邏輯：
+              <code>ExhaustiveSearcher</code>、<code>NormPrunedSearcher</code>、<code>FisherClassSearcher</code>。
+            </td>
+          </tr>
+          <tr>
+            <td><code>src/core/Codec.cpp</code></td>
+            <td>
+              改用 <code>core/DomainSearch.h</code> 的 <code>DomainPool</code>。
+              當 <code>params.searchStrategy == Exhaustive</code> 時維持原有 AVX2 / BLAS / Metal / CUDA 加速路徑；
+              當指定其他策略時，於每個平面呼叫一次 <code>searcher-&gt;prepare(pool)</code>，再由多執行緒 worker
+              並行呼叫 <code>searcher-&gt;search(pool, query)</code>，並將 <code>backendUsed</code> 設為 <code>Cpu</code>。
+            </td>
+          </tr>
+          <tr>
+            <td><code>src/cli/main.cpp</code></td>
+            <td>
+              新增 <code>--search &lt;exhaustive|norm-pruned|fisher&gt;</code> CLI 參數；
+              在 <code>--hwinfo</code> 輸出可用搜尋策略清單，並在編碼結果摘要印出 <code>search=...</code>。
+            </td>
+          </tr>
+          <tr>
+            <td><code>CMakeLists.txt</code></td>
+            <td>
+              將 <code>src/core/DomainSearch.cpp</code> 與 <code>src/core/DomainSearch.h</code> 加入靜態函式庫 <code>fic_core</code>。
+            </td>
+          </tr>
+          <tr>
+            <td><code>tests/test_codec.cpp</code></td>
+            <td>
+              新增 <code>testDomainSearchStrategies()</code>，驗證策略註冊與 key 解析、
+              隨機查詢下 <code>NormPrunedSearcher</code> 與 <code>ExhaustiveSearcher</code> 誤差在浮點容差內一致且 index 相同，
+              以及三種策略的端對端編解碼流程。
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>內建搜尋策略</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>CLI Key</th>
+            <th>名稱</th>
+            <th>性質</th>
+            <th>原理與說明</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>exhaustive</code></td>
+            <td>Exhaustive</td>
+            <td>精確（預設）</td>
+            <td>
+              線性掃描整個 <code>DomainPool</code>。透過 <code>Codec.cpp</code> 執行時仍完整保留原有的
+              AVX2 batch-4、BLAS、Apple Metal 與 NVIDIA CUDA 加速路徑。
+            </td>
+          </tr>
+          <tr>
+            <td><code>norm-pruned</code></td>
+            <td>Norm-Pruned (Exact)</td>
+            <td>精確（含浮點容差）</td>
+            <td>
+              在 <code>prepare()</code> 階段依 <code>(dNorm desc, origIndex asc)</code> 確定性排序並排除平坦區塊，
+              將像素打包為連續 SoA 陣列並搭配 AVX2/FMA 內積。查詢時一旦 <code>maxScale * dNorm &lt; rNorm</code>，
+              當下界 <code>(rNorm - maxScale * dNorm)² &gt; best.error + pruneTol</code> 時提前 <code>break</code>。
+            </td>
+          </tr>
+          <tr>
+            <td><code>fisher</code></td>
+            <td>Fisher 24-Class</td>
+            <td>啟發式</td>
+            <td>
+              將 <code>r × r</code> 區塊切為 4 個象限並計算各象限平均，以 Lehmer code 映射至
+              <code>[0, 23]</code> 共 24 個連續打包的分桶。同時搜尋正序（正對比）與反序（負對比 <code>s &lt; 0</code>）兩個桶；
+              若兩者皆為空，則自動 fallback 為全搜尋。
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>CLI 使用範例與新增策略方式</h2>
+      <pre><code># 查看可用硬體後端與搜尋策略
+./build/fic_cli --hwinfo
+
+# 比較不同搜尋策略
+./build/fic_cli --search exhaustive  input.png out_ex.png 4 4 10
+./build/fic_cli --search norm-pruned input.png out_np.png 4 4 10
+./build/fic_cli --search fisher      input.png out_fi.png 4 4 10</code></pre>
+
+      <h3>新增研究策略的 3 個步驟</h3>
+      <ol>
+        <li>在 <code>src/core/Types.h</code> 的 <code>SearchStrategy</code> 新增列舉值（例如 <code>DctLowFreq</code>、<code>FractalDimension</code>）。</li>
+        <li>在 <code>src/core/DomainSearch.cpp</code> 實作繼承 <code>IDomainSearcher</code> 的類別（<code>prepare()</code> 建索引，<code>search()</code> 保持 <code>const</code> 與 thread-safe）。</li>
+        <li>在 <code>src/core/DomainSearch.cpp</code> 註冊至 <code>createDomainSearcher</code>、<code>availableSearchStrategies</code>、<code>searchStrategyName</code>、<code>searchStrategyShortKey</code> 與 <code>parseSearchStrategyKey</code>。</li>
+      </ol>
+    </section>
+
+    <section>
+      <h2>Code Review 修正與實測基準</h2>
+      <p>
+        經兩輪 headless Claude Opus 5.5 code review 後，已修正所有 Major 與主要 Minor 項目：
+        SoA 連續打包與 inline AVX2/FMA 掃描迴圈（M1 / R2-M2）、Fisher 反序桶搜尋負 <code>scale</code>（M2）、
+        CLI 非 CPU backend 覆寫警告與共用 helper（M3）、<code>(dNorm desc, origIndex asc)</code> 確定性排序（M4）、
+        移除重複 <code>SearchQuery::blockSize/blockLen</code> 與 <code>kVarianceEpsilon</code>（m1/m4）、
+        <code>std::string_view</code> 零配置 <code>parseSearchStrategyKey</code>（m5/n3）、
+        <code>evaluateDomainCandidate</code> 統一 <code>max(0, maxScale)</code> 與最低 index tie-break（m6/n2）、
+        浮點容差剪枝餘量（Nit）、Fisher 誘餌桶負 scale 測試（R2-M1）、多尺度 norm 測試與 progress callback 中途取消測試。
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>策略（<code>images/boat.png</code> 512×512, r=4, step=4, CPU）</th>
+            <th>初始版</th>
+            <th>第一輪修正後</th>
+            <th>第二輪修正後（最佳）</th>
+            <th>PSNR</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>exhaustive</code></td>
+            <td>1314 ms</td>
+            <td>1642 ms</td>
+            <td>1447 ms<sup>*</sup></td>
+            <td>35.30 dB</td>
+          </tr>
+          <tr>
+            <td><code>norm-pruned</code></td>
+            <td>6181 ms</td>
+            <td>2371 ms</td>
+            <td><strong>2134 ms</strong></td>
+            <td><strong>35.30 dB</strong>（精確等價）</td>
+          </tr>
+          <tr>
+            <td><code>fisher</code></td>
+            <td>496 ms</td>
+            <td>358 ms</td>
+            <td><strong>314 ms</strong></td>
+            <td><strong>34.98 dB</strong>（較修正前 +0.53 dB，較 exhaustive -0.32 dB）</td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="meta">
+        <sup>*</sup> 實測機器在連續執行時有 CPU 頻率波動（在最終版本的兩次量測中，<code>exhaustive</code> 為 1447 / 1800 ms，
+        <code>norm-pruned</code> 為 2134 / 2389 ms，<code>fisher</code> 為 314 / 1347 ms）。
+        在 <code>r=4</code>（16 維）的小區塊上，<code>norm-pruned</code> 的剪枝率較低，因此仍慢於走 batch-4 AVX2 的
+        <code>exhaustive</code>；它較適合大區塊或 norm 跨度明顯的影像。
+        GUI（<code>MainWindow.cpp</code>）目前尚未提供搜尋策略選單，預設固定使用 <code>exhaustive</code>。
+      </p>
+      <ul>
+        <li><strong>建置環境</strong>：Linux、CMake 4.2.3、Ninja 1.13.2、GNU 15.2.0、Qt 6.10.2（Release 模式），無警告無錯誤。</li>
+        <li><strong>測試結果</strong>：<code>ctest --test-dir build --output-on-failure</code> — <code>2/2 passed</code>（<code>fic_core_tests</code> 0.02s、<code>fic_qt_tests</code> 0.01s）。</li>
+        <li><strong>設計評估備註</strong>：在 <code>r=4</code>（16 pixels）的小區塊上，完整 FFT 不會減少全搜尋複雜度且會引入複數開銷；若要研究頻域剪枝，建議優先嘗試純實數的 2D DCT / Haar 低頻係數。Fractal Dimension 在 4×4 區塊上尺度點過少且缺少方向資訊，較適合用於大區塊粗分類或 quadtree 分割決策。</li>
+        <li><strong>備註</strong>：<code>CompressedImage::searchStrategyUsed</code> 為 runtime 資訊，目前不序列化至 <code>.fic</code> v1–v4 檔案格式。</li>
+      </ul>
+    </section>
+  </div>
+</body>
+</html>

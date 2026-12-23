@@ -1,5 +1,6 @@
 #include "core/Codec.h"
 #include "core/ComputeBackend.h"
+#include "core/DomainSearch.h"
 #include "qt/ImageConv.h"
 #include "qt/ImageIO.h"
 
@@ -50,8 +51,8 @@ bool parseRawSpec(const QString& spec, int& width, int& height, int& channels) {
 void printUsage() {
     std::cerr
         << "Usage: fic_cli --hwinfo\n"
-        << "       fic_cli [--ycbcr] [--backend <auto|cpu|metal|apple|nvidia|intel>] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
-        << "       fic_cli [--ycbcr] [--backend <auto|cpu|metal|apple|nvidia|intel>] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n";
+        << "       fic_cli [--ycbcr] [--backend <auto|cpu|metal|apple|nvidia|intel>] [--search <exhaustive|norm-pruned|fisher>] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
+        << "       fic_cli [--ycbcr] [--backend <auto|cpu|metal|apple|nvidia|intel>] [--search <exhaustive|norm-pruned|fisher>] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n";
 }
 
 void printHardwareInfo() {
@@ -63,6 +64,11 @@ void printHardwareInfo() {
                   << " (" << fic::backendName(b) << ")"
                   << (b == hw.preferredBackend ? " [preferred]" : "")
                   << "\n";
+    }
+    std::cout << "Available search strategies:\n";
+    for (fic::SearchStrategy s : fic::availableSearchStrategies()) {
+        std::cout << "  - " << fic::searchStrategyShortKey(s)
+                  << " (" << fic::searchStrategyName(s) << ")\n";
     }
 }
 
@@ -76,6 +82,7 @@ int main(int argc, char* argv[]) {
     int rawH = 0;
     int rawC = 0;
     fic::ComputeBackend requestedBackend = fic::ComputeBackend::Auto;
+    fic::SearchStrategy requestedSearch = fic::SearchStrategy::Exhaustive;
 
     while (argIdx < argc) {
         const std::string arg = argv[argIdx];
@@ -88,6 +95,13 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--backend") {
             if (argIdx + 1 >= argc || !fic::parseBackendKey(argv[argIdx + 1], requestedBackend)) {
                 std::cerr << "Invalid backend name (expected auto, cpu, metal, apple, nvidia, or intel).\n";
+                printUsage();
+                return 1;
+            }
+            argIdx += 2;
+        } else if (arg == "--search") {
+            if (argIdx + 1 >= argc || !fic::parseSearchStrategyKey(argv[argIdx + 1], requestedSearch)) {
+                std::cerr << "Invalid search strategy (expected exhaustive, norm-pruned, or fisher).\n";
                 printUsage();
                 return 1;
             }
@@ -114,7 +128,14 @@ int main(int argc, char* argv[]) {
 
     fic::CompressionParams params;
     params.backend = requestedBackend;
-    if (requestedBackend != fic::ComputeBackend::Auto && !fic::isBackendAvailable(requestedBackend)) {
+    params.searchStrategy = requestedSearch;
+    if (!fic::searchStrategySupportsAcceleratedBackend(requestedSearch)
+        && requestedBackend != fic::ComputeBackend::Auto
+        && requestedBackend != fic::ComputeBackend::Cpu) {
+        std::cerr << "Warning: search strategy '" << fic::searchStrategyShortKey(requestedSearch)
+                  << "' runs on CPU; overriding requested backend '"
+                  << fic::backendName(requestedBackend) << "'.\n";
+    } else if (requestedBackend != fic::ComputeBackend::Auto && !fic::isBackendAvailable(requestedBackend)) {
         std::cerr << "Warning: backend '" << fic::backendName(requestedBackend)
                   << "' is not available on this machine; falling back to "
                   << fic::backendName(fic::resolveBackend(requestedBackend)) << ".\n";
@@ -182,6 +203,7 @@ int main(int argc, char* argv[]) {
               << " (" << csName
               << ", " << compressed.totalBlocks() << " blocks)"
               << " | backend=" << fic::backendName(compressed.backendUsed)
+              << " | search=" << fic::searchStrategyShortKey(compressed.searchStrategyUsed)
               << " | bitrate=" << bpp << " bpp"
               << " | ratio=" << ratio << ":1"
               << " | encode=" << encMs << "ms"

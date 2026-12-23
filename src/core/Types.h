@@ -82,6 +82,12 @@ enum class ComputeBackend : std::uint8_t {
     AppleMetal = 5,
 };
 
+enum class SearchStrategy : std::uint8_t {
+    Exhaustive = 0,
+    NormPruned = 1,
+    FisherClass = 2,
+};
+
 struct CompressionParams {
     int rangeSize = 4;        // Range block side length (e.g., 4 or 8)
     int domainStep = 4;       // Sliding step in pixels when sampling domain blocks
@@ -89,6 +95,7 @@ struct CompressionParams {
     int threads = 0;          // 0 = auto-detect hardware concurrency
     ColorSpace colorSpace = ColorSpace::Rgb; // Used for 3-channel inputs; ignored for 1-channel
     ComputeBackend backend = ComputeBackend::Auto; // Auto selects best detected platform backend
+    SearchStrategy searchStrategy = SearchStrategy::Exhaustive; // Domain pool classification/search strategy
 };
 
 struct BlockTransform {
@@ -108,6 +115,7 @@ struct CompressedImage {
     int domainStep = 4;
     ColorSpace colorSpace = ColorSpace::Grayscale;
     ComputeBackend backendUsed = ComputeBackend::Cpu; // Backend that actually completed encoding
+    SearchStrategy searchStrategyUsed = SearchStrategy::Exhaustive; // Runtime-only metadata (not serialized in .fic v1-v4)
     std::vector<std::vector<BlockTransform>> channels;
 
     [[nodiscard]] int channelCount() const noexcept {

@@ -23,6 +23,8 @@ add_library(fic_core STATIC
     src/core/Codec.h
     src/core/ComputeBackend.cpp
     src/core/ComputeBackend.h
+    src/core/DomainSearch.cpp
+    src/core/DomainSearch.h
     src/core/Types.h
 )
 
