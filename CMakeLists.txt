@@ -25,6 +25,8 @@ add_library(fic_core STATIC
     src/core/ColorConvert.h
     src/core/ComputeBackend.cpp
     src/core/ComputeBackend.h
+    src/core/Deblock.cpp
+    src/core/Deblock.h
     src/core/Decoder.cpp
     src/core/DomainPool.cpp
     src/core/DomainPool.h
@@ -32,9 +34,14 @@ add_library(fic_core STATIC
     src/core/DomainSearch.h
     src/core/Encoder.cpp
     src/core/FicFormat.cpp
+    src/core/KdTreeSearcher.cpp
+    src/core/KdTreeSearcher.h
     src/core/CpuDomainSearch.cpp
     src/core/CpuDomainSearch.h
     src/core/Parallel.h
+    src/core/Quadtree.cpp
+    src/core/Quadtree.h
+    src/core/Quantizer.h
     src/core/Types.h
     src/core/backends/BlasBackend.cpp
     src/core/backends/BlasBackend.h

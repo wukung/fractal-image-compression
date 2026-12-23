@@ -1,5 +1,7 @@
 #include "core/DomainSearch.h"
 
+#include "core/KdTreeSearcher.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -105,6 +107,8 @@ const StrategyInfo kStrategies[] = {
     // cost time for little gain (see T4 in Tech.html).
     {SearchStrategy::QuadrantClass, "fast", "Fast (Quadrant Class)", {"classified"}, false,
         []() -> SearcherPtr { return std::make_unique<QuadrantSearcher>(2); }},
+    {SearchStrategy::KdTree, "kd-tree", "KD-Tree (Nearest Neighbor)", {"kdtree", "saupe", "nn"}, false,
+        []() -> SearcherPtr { return createKdTreeSearcher(); }},
 };
 
 const StrategyInfo& strategyInfo(SearchStrategy strategy) noexcept {

@@ -2,9 +2,12 @@
 #include "core/Codec.h"
 #include "core/ComputeBackend.h"
 #include "core/CpuDomainSearch.h"
+#include "core/Deblock.h"
 #include "core/DomainPool.h"
 #include "core/DomainSearch.h"
+#include "core/KdTreeSearcher.h"
 #include "core/Parallel.h"
+#include "core/Quadtree.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1784,6 +1787,351 @@ void testDecodeMatchesReference() {
     }
 }
 
+// Smooth shading with a busy corner, so that a quadtree uses several block sizes.
+fic::Image makeMixedImage(int w, int h, int channels) {
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<float> noise(-60.0f, 60.0f);
+    fic::Image img;
+    img.channels.resize(static_cast<std::size_t>(channels));
+    for (int c = 0; c < channels; ++c) {
+        auto& plane = img.channels[c];
+        plane.width = w;
+        plane.height = h;
+        plane.pixels.resize(static_cast<std::size_t>(w) * h);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const float busy = (x < w / 3 && y < h / 2) ? noise(rng) : 0.0f;
+                plane.at(x, y) = std::clamp(
+                    128.0f + 50.0f * std::sin(0.05f * (x + 10 * c)) * std::cos(0.04f * y) + busy, 0.0f, 255.0f);
+            }
+        }
+    }
+    return img;
+}
+
+bool sameTransforms(const fic::CompressedImage& a, const fic::CompressedImage& b) {
+    if (a.channelCount() != b.channelCount() || a.blockLevels != b.blockLevels) {
+        return false;
+    }
+    for (int c = 0; c < a.channelCount(); ++c) {
+        if (a.channels[c].size() != b.channels[c].size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.channels[c].size(); ++i) {
+            const auto& s = a.channels[c][i];
+            const auto& t = b.channels[c][i];
+            if (s.domainX != t.domainX || s.domainY != t.domainY || s.symmetry != t.symmetry
+                || s.scale != t.scale || s.offset != t.offset) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void testKdTreeSearch() {
+    const fic::Image img = makeMixedImage(96, 80, 1);
+    const fic::GrayImage& plane = img.channels[0];
+    for (const int r : {2, 3, 4, 5, 8, 16, 32}) {
+        const auto exact = fic::createDomainSearcher(fic::SearchStrategy::Exhaustive);
+        const auto unlimited = fic::createKdTreeSearcher(fic::kUnlimitedLeaves);
+        const auto limited = fic::createKdTreeSearcher(4);
+        const fic::DomainSource source{plane, r, 1, std::size_t{1} << 30, nullptr};
+        std::string err;
+        check(exact->prepare(source, &err) && unlimited->prepare(source, &err) && limited->prepare(source, &err),
+              "kd-tree searcher prepares");
+
+        const int len = r * r;
+        constexpr int kCount = 60;
+        std::vector<float> ranges(static_cast<std::size_t>(kCount) * len);
+        std::vector<float> norms(kCount);
+        for (int q = 0; q < kCount; ++q) {
+            norms[q] = fic::detail::extractCenteredRangeBlock(
+                plane, q * 37 % (96 / r) * r, q * 17 % (80 / r) * r, r,
+                ranges.data() + static_cast<std::size_t>(q) * len).normSq;
+        }
+        for (const float maxScale : {0.99f, 0.2f}) {
+            fic::RangeBatch batch{ranges.data(), norms.data(), kCount, maxScale, nullptr};
+            std::vector<float> scratch;
+            std::vector<fic::detail::RangeMatch> want(kCount);
+            std::vector<fic::detail::RangeMatch> all(kCount);
+            std::vector<fic::detail::RangeMatch> some(kCount);
+            check(exact->search(batch, scratch, want.data()) && unlimited->search(batch, scratch, all.data())
+                      && limited->search(batch, scratch, some.data()),
+                  "kd-tree searches complete");
+            bool equal = true;
+            bool ordered = true;
+            for (int q = 0; q < kCount; ++q) {
+                const float slack = 1e-4f * (norms[q] + 1.0f);
+                equal = equal && std::fabs(all[q].score - want[q].score) <= slack;
+                ordered = ordered && some[q].score >= want[q].score - slack && some[q].domainIndex >= 0;
+            }
+            check(equal, "kd-tree search without a leaf limit is exact");
+            check(ordered, "limited kd-tree search returns valid matches");
+
+            std::atomic<bool> cancel{true};
+            batch.cancelFlag = &cancel;
+            check(!unlimited->search(batch, scratch, all.data()), "kd-tree search can be canceled");
+        }
+    }
+
+    fic::GrayImage flat;
+    flat.width = flat.height = 32;
+    flat.pixels.assign(32 * 32, 77.0f);
+    const auto searcher = fic::createKdTreeSearcher();
+    check(searcher->prepare({flat, 4, 1, std::size_t{1} << 30, nullptr}, nullptr), "flat plane is accepted");
+    std::vector<float> range(16, 1.0f);
+    const float norm = 16.0f;
+    fic::detail::RangeMatch match;
+    std::vector<float> scratch;
+    check(searcher->search({range.data(), &norm, 1, 0.99f, nullptr}, scratch, &match) && match.domainIndex < 0,
+          "a pool without domains gives no match");
+}
+
+void testQuadtree(const TempDir& tempDir) {
+    fic::CompressionParams params;
+    params.partition = fic::PartitionMode::Quadtree;
+    params.rangeSize = 4;
+    params.domainStep = 4;
+    params.maxRangeSize = 32;
+
+    // Sizes that are not multiples of the largest block, and one too small for it.
+    struct Case { int w; int h; int channels; fic::ColorSpace space; };
+    for (const Case& c : {Case{100, 76, 1, fic::ColorSpace::Grayscale}, Case{133, 90, 3, fic::ColorSpace::Rgb},
+                          Case{120, 104, 3, fic::ColorSpace::YCbCr420}, Case{24, 16, 1, fic::ColorSpace::Grayscale}}) {
+        const fic::Image img = makeMixedImage(c.w, c.h, c.channels);
+        params.colorSpace = c.space;
+        for (const fic::SearchStrategy strategy : fic::availableSearchStrategies()) {
+            params.searchStrategy = strategy;
+            std::string err;
+            int last = 0;
+            int total = 0;
+            bool monotonic = true;
+            const auto encoded = fic::encode(img, params, [&](int done, int all) {
+                monotonic = monotonic && done >= last && done <= all;
+                last = done;
+                total = all;
+            }, nullptr, &err);
+            check(encoded.hasValidShape(), "quadtree image is valid");
+            check(monotonic && last == total && total > 0, "quadtree progress is monotonic and completes");
+
+            for (int ch = 0; ch < encoded.channelCount(); ++ch) {
+                std::vector<int> covered(static_cast<std::size_t>(encoded.planeWidth(ch)) * encoded.planeHeight(ch));
+                fic::detail::walkBlockLevels(
+                    fic::detail::planeGeometry(encoded, ch), encoded.blockLevels[ch],
+                    [&](std::size_t, int x, int y, int level) {
+                        for (int i = 0; i < (4 << level) * (4 << level); ++i) {
+                            ++covered[static_cast<std::size_t>(y + i / (4 << level)) * encoded.planeWidth(ch)
+                                + x + i % (4 << level)];
+                        }
+                        return true;
+                    });
+                check(std::all_of(covered.begin(), covered.end(), [](int n) { return n == 1; }),
+                      "quadtree blocks cover every pixel once");
+            }
+
+            const std::string path = tempDir.filePath("quadtree.fic");
+            fic::CompressedImage loaded;
+            check(fic::saveCompressed(encoded, path, &err) && fic::loadCompressed(path, loaded, &err),
+                  "quadtree image is saved and loaded");
+            check(readVersionByte(path) == 5u, "quadtree image uses .fic v5");
+            check(fic::serializedSizeBytes(encoded) == std::filesystem::file_size(path),
+                  "quadtree size estimate matches the file");
+            check(sameTransforms(encoded, loaded) && loaded.maxRangeSize == 32, "quadtree file is lossless");
+
+            const fic::Image one = fic::decode(loaded, 8, 1, fic::PostFilter::Deblock);
+            const fic::Image many = fic::decode(encoded, 8, 5, fic::PostFilter::Deblock);
+            bool same = one.channelCount() == many.channelCount() && one.channelCount() > 0;
+            for (int ch = 0; same && ch < one.channelCount(); ++ch) {
+                same = one.channels[ch].pixels == many.channels[ch].pixels;
+            }
+            check(same, "quadtree decoding does not depend on the thread count");
+        }
+    }
+
+    // The tolerance controls the block sizes, and all sizes decode correctly.
+    const fic::Image img = makeMixedImage(128, 128, 1);
+    params.colorSpace = fic::ColorSpace::Grayscale;
+    params.searchStrategy = fic::SearchStrategy::Exhaustive;
+    std::size_t previousBlocks = std::numeric_limits<std::size_t>::max();
+    double previousPsnr = 1000.0;
+    for (const float tolerance : {0.0f, 4.0f, 10.0f, 1000.0f}) {
+        params.quadtreeTolerance = tolerance;
+        const auto encoded = fic::encode(img, params);
+        const double psnr = fic::computePsnr(img, fic::decode(encoded, 12));
+        check(encoded.channels[0].size() <= previousBlocks && psnr <= previousPsnr + 0.1,
+              "a higher tolerance gives fewer blocks and less quality");
+        previousBlocks = encoded.channels[0].size();
+        previousPsnr = psnr;
+        if (tolerance == 0.0f) {
+            check(encoded.channels[0].size() == 32u * 32u, "zero tolerance splits everything");
+        } else if (tolerance == 4.0f) {
+            const auto& levels = encoded.blockLevels[0];
+            check(std::count(levels.begin(), levels.end(), 0) > 0 && std::count(levels.begin(), levels.end(), 0)
+                      < static_cast<std::ptrdiff_t>(levels.size()),
+                  "mixed content uses several block sizes");
+            // One step from a constant plane has a closed form per block.
+            fic::Decoder decoder(encoded, 2);
+            decoder.stepOne();
+            const fic::Image first = decoder.currentImage();
+            bool exact = true;
+            fic::detail::walkBlockLevels(
+                fic::detail::planeGeometry(encoded, 0), levels, [&](std::size_t i, int x, int y, int level) {
+                    const auto& t = encoded.channels[0][i];
+                    const float value = std::clamp(t.scale * 128.0f + t.offset, 0.0f, 255.0f);
+                    const int last = (4 << level) - 1;
+                    exact = exact && std::fabs(first.channels[0].at(x, y) - value) < 1e-3f
+                        && std::fabs(first.channels[0].at(x + last, y + last) - value) < 1e-3f;
+                    return true;
+                });
+            check(exact, "quadtree blocks are decoded at their own position");
+        } else if (tolerance == 1000.0f) {
+            check(encoded.channels[0].size() == 4u * 4u, "a huge tolerance keeps the largest blocks");
+        }
+    }
+
+    std::string err;
+    params.quadtreeTolerance = -1.0f;
+    check(fic::encode(img, params, {}, nullptr, &err).empty() && !err.empty(), "negative tolerance is rejected");
+    params.quadtreeTolerance = 8.0f;
+    for (const int badSize : {2, 12, 512}) {
+        params.maxRangeSize = badSize;
+        err.clear();
+        check(fic::encode(img, params, {}, nullptr, &err).empty() && !err.empty(), "bad largest block is rejected");
+    }
+    params.maxRangeSize = 16;
+    std::atomic<bool> cancel{true};
+    err.clear();
+    check(fic::encode(img, params, {}, &cancel, &err).empty() && err.empty(), "quadtree encoding can be canceled");
+
+    auto broken = fic::encode(img, params);
+    broken.blockLevels[0].push_back(0);
+    broken.channels[0].push_back({});
+    check(!broken.hasValidShape(), "blocks beyond the plane are rejected");
+    broken.blockLevels[0].resize(broken.blockLevels[0].size() - 2);
+    broken.channels[0].resize(broken.channels[0].size() - 2);
+    check(!broken.hasValidShape() && !fic::Decoder(broken).isValid(), "missing levels are rejected");
+}
+
+void testDamagedQuadtreeFiles(const TempDir& tempDir) {
+    fic::CompressionParams params;
+    params.partition = fic::PartitionMode::Quadtree;
+    params.domainStep = 3; // Leaves unused index values that a damaged file can contain
+    const auto encoded = fic::encode(makeMixedImage(92, 68, 1), params);
+    const std::string path = tempDir.filePath("damaged.fic");
+    check(fic::saveCompressed(encoded, path), "file to damage is saved");
+    std::vector<char> good(static_cast<std::size_t>(std::filesystem::file_size(path)));
+    std::ifstream(path, std::ios::binary).read(good.data(), static_cast<std::streamsize>(good.size()));
+
+    const auto tryLoad = [&](const std::vector<char>& bytes, fic::CompressedImage& out) {
+        std::ofstream(path, std::ios::binary | std::ios::trunc)
+            .write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        return fic::loadCompressed(path, out);
+    };
+    fic::CompressedImage loaded;
+    for (const std::size_t keep : {good.size() - 1, good.size() / 2, std::size_t{30}, std::size_t{10}}) {
+        check(!tryLoad({good.begin(), good.begin() + static_cast<std::ptrdiff_t>(keep)}, loaded),
+              "truncated quadtree file is rejected");
+    }
+    std::mt19937 rng(5);
+    bool safe = true;
+    for (int i = 0; i < 400; ++i) {
+        std::vector<char> bad = good;
+        for (int k = 0; k < 3; ++k) {
+            // Every other round only damages the header.
+            const std::size_t limit = i % 2 == 0 ? std::min<std::size_t>(48, bad.size()) : bad.size();
+            bad[8 + rng() % (limit - 8)] = static_cast<char>(rng());
+        }
+        fic::CompressedImage image;
+        if (tryLoad(bad, image)) {
+            safe = safe && image.hasValidShape() && fic::decode(image, 1, 1).hasValidShape();
+        }
+    }
+    check(safe, "damaged quadtree files are rejected or decode safely");
+}
+
+void testDeblocking() {
+    constexpr int kSize = 64;
+    const auto makePlane = [](const auto& pixel) {
+        fic::GrayImage p;
+        p.width = p.height = kSize;
+        p.pixels.resize(kSize * kSize);
+        for (int y = 0; y < kSize; ++y) {
+            for (int x = 0; x < kSize; ++x) p.at(x, y) = pixel(x, y);
+        }
+        return p;
+    };
+    const auto filter = [](fic::GrayImage p, int r, int threads) {
+        const int grid = kSize / r;
+        fic::detail::deblockPlane(p, grid * grid, [=](int i) {
+            return fic::detail::RangeBlock{i % grid * r, i / grid * r, r};
+        }, r, threads);
+        return p;
+    };
+    // A checkerboard of blocks that differ by `step`.
+    const auto blocks = [&](int r, float step) {
+        return makePlane([=](int x, int y) { return 100.0f + ((x / r + y / r) % 2 != 0 ? step : 0.0f); });
+    };
+
+    const auto flat = makePlane([](int, int) { return 90.0f; });
+    check(filter(flat, 8, 1).pixels == flat.pixels, "deblocking keeps flat planes");
+    const auto artifacts = blocks(8, 10.0f);
+    const auto smoothed = filter(artifacts, 8, 1);
+    check(std::fabs(smoothed.at(8, 4) - smoothed.at(7, 4)) < 5.0f
+              && std::fabs(smoothed.at(4, 8) - smoothed.at(4, 7)) < 5.0f,
+          "deblocking reduces small steps in both directions");
+    check(smoothed.at(4, 4) == 100.0f && smoothed.at(12, 4) == 110.0f, "deblocking keeps block interiors");
+    const auto edges = blocks(8, 80.0f);
+    check(filter(edges, 8, 1).pixels == edges.pixels, "deblocking keeps large steps as edges");
+    for (const int r : {2, 4}) {
+        const auto fine = blocks(r, 10.0f);
+        check(filter(fine, r, 1).pixels == fine.pixels, "deblocking skips seams between small blocks");
+    }
+
+    // The decoder filters only its output, for uniform images too.
+    fic::CompressionParams params;
+    params.rangeSize = 8;
+    const auto encoded = fic::encode(makeMixedImage(96, 80, 1), params);
+    fic::Decoder decoder(encoded, 2);
+    decoder.stepOne();
+    const auto plain = decoder.currentImage();
+    decoder.setPostFilter(fic::PostFilter::Deblock);
+    const auto filtered = decoder.currentImage();
+    auto expected = plain.channels[0];
+    fic::detail::deblockPlane(expected, 12 * 10, [](int i) {
+        return fic::detail::RangeBlock{i % 12 * 8, i / 12 * 8, 8};
+    }, 8, 1);
+    check(filtered.channels[0].pixels == expected.pixels && filtered.channels[0].pixels != plain.channels[0].pixels,
+          "decoder applies the post filter to its output");
+    decoder.setPostFilter(fic::PostFilter::None);
+    check(decoder.currentImage().channels[0].pixels == plain.channels[0].pixels,
+          "the post filter does not affect the iteration");
+
+    // Blocks of 4 and 8 side by side, on a plane large enough for several threads.
+    std::mt19937 rng(3);
+    fic::GrayImage noisy;
+    noisy.width = noisy.height = 512;
+    noisy.pixels.resize(512 * 512);
+    for (float& v : noisy.pixels) v = 100.0f + static_cast<float>(rng() % 6);
+    std::vector<fic::detail::RangeBlock> mixed;
+    for (int y = 0; y < 512; y += 8) {
+        for (int x = 0; x < 512; x += 8) {
+            if (rng() % 2 == 0) {
+                mixed.push_back({x, y, 8});
+            } else {
+                for (int i = 0; i < 4; ++i) mixed.push_back({x + i % 2 * 4, y + i / 2 * 4, 4});
+            }
+        }
+    }
+    const auto at = [&](int i) { return mixed[static_cast<std::size_t>(i)]; };
+    auto one = noisy;
+    auto many = noisy;
+    fic::detail::deblockPlane(one, static_cast<int>(mixed.size()), at, 4, 1);
+    fic::detail::deblockPlane(many, static_cast<int>(mixed.size()), at, 4, 7);
+    check(one.pixels == many.pixels && one.pixels != noisy.pixels,
+          "deblocking does not depend on the thread count");
+}
+
 } // namespace
 
 int main() {
@@ -1802,6 +2150,10 @@ int main() {
     testClassifiedSearch();
     testParallelRows();
     testDecodeMatchesReference();
+    testKdTreeSearch();
+    testQuadtree(tempDir);
+    testDamagedQuadtreeFiles(tempDir);
+    testDeblocking();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed.\n";

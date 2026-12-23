@@ -5,6 +5,7 @@
 #include "qt/ImageIO.h"
 
 #include <QAbstractItemView>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -53,7 +54,11 @@ void MainWindow::buildUi() {
 
     // Top control bar
     auto* controlsBox = new QGroupBox("Compression Settings", central);
-    auto* controlsLayout = new QHBoxLayout(controlsBox);
+    auto* controlsRows = new QVBoxLayout(controlsBox);
+    auto* controlsLayout = new QHBoxLayout();
+    auto* optionsLayout = new QHBoxLayout();
+    controlsRows->addLayout(controlsLayout);
+    controlsRows->addLayout(optionsLayout);
 
     m_openBtn = new QPushButton("Open Image", controlsBox);
     m_openFicBtn = new QPushButton("Open .fic", controlsBox);
@@ -106,7 +111,32 @@ void MainWindow::buildUi() {
     }
     m_searchCombo->setToolTip(
         "Every strategy except Exhaustive runs on the CPU. Norm-Pruned gives the same quality as "
-        "Exhaustive; Fisher and Fast trade a little PSNR for speed.");
+        "Exhaustive; Fisher, Fast, and KD-Tree trade a little PSNR for speed. KD-Tree gains the most "
+        "with small domain steps.");
+
+    m_partitionCombo = new QComboBox(controlsBox);
+    m_partitionCombo->addItem("Uniform", static_cast<int>(fic::PartitionMode::Uniform));
+    m_partitionCombo->addItem("Quadtree", static_cast<int>(fic::PartitionMode::Quadtree));
+    m_partitionCombo->setToolTip(
+        "Quadtree uses large blocks where they fit well and splits the others down to the range size. "
+        "Runs on the CPU.");
+
+    m_maxRangeCombo = new QComboBox(controlsBox);
+    for (int size : {8, 16, 32}) {
+        m_maxRangeCombo->addItem(QString("%1 x %1").arg(size), size);
+    }
+    m_maxRangeCombo->setCurrentIndex(m_maxRangeCombo->findData(fic::CompressionParams{}.maxRangeSize));
+    m_maxRangeCombo->setToolTip("Largest quadtree block");
+
+    m_toleranceSpin = new QDoubleSpinBox(controlsBox);
+    m_toleranceSpin->setRange(0.0, 50.0);
+    m_toleranceSpin->setDecimals(1);
+    m_toleranceSpin->setValue(static_cast<double>(fic::CompressionParams{}.quadtreeTolerance));
+    m_toleranceSpin->setToolTip("Quadtree blocks with a higher RMS error are split. Lower is better but larger.");
+
+    m_deblockCheck = new QCheckBox("Deblock", controlsBox);
+    m_deblockCheck->setToolTip(
+        "Smooth the seams of blocks of 8 x 8 and larger after decoding. Does not change the .fic file.");
 
     m_domainStepSpin = new QSpinBox(controlsBox);
     m_domainStepSpin->setRange(1, 16);
@@ -148,14 +178,20 @@ void MainWindow::buildUi() {
     controlsLayout->addWidget(m_backendCombo);
     controlsLayout->addWidget(new QLabel("Search:", controlsBox));
     controlsLayout->addWidget(m_searchCombo);
-    controlsLayout->addWidget(new QLabel("Range:", controlsBox));
-    controlsLayout->addWidget(m_rangeSizeCombo);
-    controlsLayout->addWidget(new QLabel("Domain Step:", controlsBox));
-    controlsLayout->addWidget(m_domainStepSpin);
-    controlsLayout->addWidget(new QLabel("Decode Iters:", controlsBox));
-    controlsLayout->addWidget(m_iterationsSpin);
-    controlsLayout->addWidget(new QLabel("Delay:", controlsBox));
-    controlsLayout->addWidget(m_iterDelaySpin);
+    const auto addOption = [&](const char* label, QWidget* widget) {
+        optionsLayout->addWidget(new QLabel(label, controlsBox));
+        optionsLayout->addWidget(widget);
+    };
+    addOption("Partition:", m_partitionCombo);
+    addOption("Range:", m_rangeSizeCombo);
+    addOption("Max Range:", m_maxRangeCombo);
+    addOption("Tolerance:", m_toleranceSpin);
+    addOption("Domain Step:", m_domainStepSpin);
+    optionsLayout->addSpacing(12);
+    addOption("Decode Iters:", m_iterationsSpin);
+    addOption("Delay:", m_iterDelaySpin);
+    optionsLayout->addWidget(m_deblockCheck);
+    optionsLayout->addStretch();
     controlsLayout->addSpacing(12);
     controlsLayout->addWidget(m_encodeBtn);
     controlsLayout->addWidget(m_cancelBtn);
@@ -210,10 +246,13 @@ void MainWindow::buildUi() {
     connect(m_saveFicBtn, &QPushButton::clicked, this, &MainWindow::onSaveFic);
     connect(m_openFicBtn, &QPushButton::clicked, this, &MainWindow::onOpenFic);
     connect(m_saveImgBtn, &QPushButton::clicked, this, &MainWindow::onSaveReconstructed);
-    connect(m_searchCombo, &QComboBox::currentIndexChanged, this, &MainWindow::updateBackendEnabled);
+    connect(m_searchCombo, &QComboBox::currentIndexChanged, this, &MainWindow::updateOptionsEnabled);
+    connect(m_partitionCombo, &QComboBox::currentIndexChanged, this, &MainWindow::updateOptionsEnabled);
+    connect(m_deblockCheck, &QCheckBox::toggled, this, &MainWindow::onDeblockToggled);
     connect(m_iterationsSpin, &QSpinBox::valueChanged, this, &MainWindow::onRedecodeChanged);
     connect(m_iterDelaySpin, &QDoubleSpinBox::valueChanged, this, &MainWindow::onIterDelayChanged);
     connect(m_colorModeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onColorModeChanged);
+    updateOptionsEnabled();
 }
 
 void MainWindow::resizeEvent(QResizeEvent* event) {
@@ -394,6 +433,9 @@ void MainWindow::onEncodeClicked() {
     params.colorSpace = currentColorSpace();
     params.backend = currentBackend();
     params.searchStrategy = currentSearchStrategy();
+    params.partition = currentPartition();
+    params.maxRangeSize = m_maxRangeCombo->currentData().toInt();
+    params.quadtreeTolerance = static_cast<float>(m_toleranceSpin->value());
     m_lastBackend = fic::ComputeBackend::Cpu;
     const int decodeIters = m_iterationsSpin->value();
 
@@ -509,6 +551,21 @@ void MainWindow::onIterDelayChanged(double seconds) {
     }
 }
 
+fic::PostFilter MainWindow::currentPostFilter() const {
+    return m_deblockCheck->isChecked() ? fic::PostFilter::Deblock : fic::PostFilter::None;
+}
+
+void MainWindow::onDeblockToggled() {
+    if (isBusy() || !m_decoder || !m_decoder->isValid()) {
+        return;
+    }
+    // The filter only affects the output, so show the current iteration again.
+    m_decoder->setPostFilter(currentPostFilter());
+    const auto decodeDuration = m_accumDecodeDuration;
+    presentDecodedFrame(!m_decodeTimer->isActive());
+    m_accumDecodeDuration = decodeDuration; // Toggling repeatedly must not add up
+}
+
 void MainWindow::startDecodeAnimation(int totalIters, qint64 encodeMs) {
     stopDecodeAnimation();
     if (m_compressed.empty()) {
@@ -520,7 +577,7 @@ void MainWindow::startDecodeAnimation(int totalIters, qint64 encodeMs) {
     m_accumDecodeDuration = {};
     m_decoder.reset(); // Release the previous planes before allocating new ones.
     m_decodedFrame = {};
-    m_decoder = std::make_unique<fic::Decoder>(m_compressed);
+    m_decoder = std::make_unique<fic::Decoder>(m_compressed, 0, currentPostFilter());
     if (!m_decoder->isValid()) {
         failDecode();
         return;
@@ -552,13 +609,19 @@ void MainWindow::finishDecodeAnimationImmediately() {
             break;
         }
     }
+    m_accumDecodeDuration += std::chrono::steady_clock::now() - t0;
+    presentDecodedFrame(true);
+}
+
+// Shows the decoder's current iteration and its metrics.
+void MainWindow::presentDecodedFrame(bool finalStep) {
+    const auto t0 = std::chrono::steady_clock::now();
     m_decoder->currentImage(m_decodedFrame);
     if (m_decodedFrame.empty()) {
         failDecode();
         return;
     }
-    const auto t1 = std::chrono::steady_clock::now();
-    m_accumDecodeDuration += (t1 - t0);
+    m_accumDecodeDuration += std::chrono::steady_clock::now() - t0;
 
     m_reconstructedImage = fic::qt::toQImage(m_decodedFrame);
     if (m_reconstructedImage.isNull()) {
@@ -569,9 +632,12 @@ void MainWindow::finishDecodeAnimationImmediately() {
     const double psnr = (m_sourceKind == SourceKind::Image && !m_sourceImage.empty())
         ? fic::computePsnr(m_sourceImage, m_decodedFrame)
         : -1.0;
+    if (finalStep) {
+        m_decodedFrame = {};
+        stopDecodeAnimation();
+    }
     const qint64 decodeMs = std::chrono::duration_cast<std::chrono::milliseconds>(m_accumDecodeDuration).count();
-    m_decodedFrame = {};
-    updateDecodeMetrics(psnr, decodeMs, true);
+    updateDecodeMetrics(psnr, decodeMs, finalStep);
     updateReconstructedPreview();
 }
 
@@ -609,32 +675,8 @@ void MainWindow::onDecodeStepTick() {
         stopDecodeAnimation();
         return;
     }
-    m_decoder->currentImage(m_decodedFrame);
-    if (m_decodedFrame.empty()) {
-        failDecode();
-        return;
-    }
-    const auto t1 = std::chrono::steady_clock::now();
-    m_accumDecodeDuration += (t1 - t0);
-
-    m_reconstructedImage = fic::qt::toQImage(m_decodedFrame);
-    if (m_reconstructedImage.isNull()) {
-        failDecode();
-        return;
-    }
-    m_saveImgBtn->setEnabled(true);
-    const double psnr = (m_sourceKind == SourceKind::Image && !m_sourceImage.empty())
-        ? fic::computePsnr(m_sourceImage, m_decodedFrame)
-        : -1.0;
-
-    const bool finalStep = (m_decoder->iteration() >= m_decodeTargetIters);
-    if (finalStep) {
-        m_decodedFrame = {};
-        stopDecodeAnimation();
-    }
-    const qint64 decodeMs = std::chrono::duration_cast<std::chrono::milliseconds>(m_accumDecodeDuration).count();
-    updateDecodeMetrics(psnr, decodeMs, finalStep);
-    updateReconstructedPreview();
+    m_accumDecodeDuration += std::chrono::steady_clock::now() - t0;
+    presentDecodedFrame(m_decoder->iteration() >= m_decodeTargetIters);
 }
 
 void MainWindow::updateDecodeMetrics(double psnr, qint64 decodeMs, bool finalStep) {
@@ -670,7 +712,10 @@ void MainWindow::updateDecodeMetrics(double psnr, qint64 decodeMs, bool finalSte
     }
 
     m_metricsLabel->setText(parts);
-    statusBar()->showMessage(finalStep
+    const bool stoppedEarly = finalStep && curIter < m_decodeTargetIters;
+    statusBar()->showMessage(stoppedEarly
+        ? QString("Playback stopped")
+        : finalStep
         ? QString("Done | Bitrate: %1 bpp | Ratio: %2:1").arg(bppText, ratioText)
         : QString("Reconstructing iteration %1 / %2... | Bitrate: %3 bpp | Ratio: %4:1")
               .arg(curIter)
@@ -778,9 +823,17 @@ fic::SearchStrategy MainWindow::currentSearchStrategy() const {
     return static_cast<fic::SearchStrategy>(m_searchCombo->currentData().toInt());
 }
 
-void MainWindow::updateBackendEnabled() {
-    // Strategies without an accelerated implementation ignore the backend selection.
-    m_backendCombo->setEnabled(!m_busy && fic::searchStrategySupportsAcceleratedBackend(currentSearchStrategy()));
+fic::PartitionMode MainWindow::currentPartition() const {
+    return static_cast<fic::PartitionMode>(m_partitionCombo->currentData().toInt());
+}
+
+void MainWindow::updateOptionsEnabled() {
+    const bool quadtree = currentPartition() == fic::PartitionMode::Quadtree;
+    // Settings without an accelerated implementation ignore the backend selection.
+    m_backendCombo->setEnabled(
+        !m_busy && fic::supportsAcceleratedBackend(currentPartition(), currentSearchStrategy()));
+    m_maxRangeCombo->setEnabled(!m_busy && quadtree);
+    m_toleranceSpin->setEnabled(!m_busy && quadtree);
 }
 
 fic::ComputeBackend MainWindow::currentBackend() const {
@@ -830,7 +883,9 @@ void MainWindow::setBusy(bool busy) {
     m_openFicBtn->setEnabled(!busy);
     m_colorModeCombo->setEnabled(!busy && hasImageSource);
     m_searchCombo->setEnabled(!busy);
-    updateBackendEnabled();
+    m_partitionCombo->setEnabled(!busy);
+    m_deblockCheck->setEnabled(!busy);
+    updateOptionsEnabled();
     m_rangeSizeCombo->setEnabled(!busy);
     m_domainStepSpin->setEnabled(!busy);
     m_encodeBtn->setEnabled(!busy && hasImageSource);

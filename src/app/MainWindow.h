@@ -16,6 +16,7 @@ namespace fic {
 class Decoder;
 }
 
+class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
@@ -45,6 +46,7 @@ private slots:
     void onReplayClicked();
     void onIterDelayChanged(double seconds);
     void onDecodeStepTick();
+    void onDeblockToggled();
     void onColorModeChanged();
 
 private:
@@ -60,13 +62,16 @@ private:
     void startDecodeAnimation(int totalIters, qint64 encodeMs);
     void finishDecodeAnimationImmediately();
     void stopDecodeAnimation();
+    void presentDecodedFrame(bool finalStep);
     void failDecode();
     void updateDecodeMetrics(double psnr, qint64 decodeMs, bool finalStep);
     void setColorModeCombo(fic::ColorSpace mode);
     [[nodiscard]] fic::ColorSpace currentColorSpace() const;
     [[nodiscard]] fic::ComputeBackend currentBackend() const;
     [[nodiscard]] fic::SearchStrategy currentSearchStrategy() const;
-    void updateBackendEnabled();
+    [[nodiscard]] fic::PartitionMode currentPartition() const;
+    [[nodiscard]] fic::PostFilter currentPostFilter() const;
+    void updateOptionsEnabled();
     [[nodiscard]] bool isBusy() const noexcept;
     void updatePreviewLabels();
     void updateOriginalPreview();
@@ -82,7 +87,11 @@ private:
     QComboBox* m_colorModeCombo = nullptr;
     QComboBox* m_backendCombo = nullptr;
     QComboBox* m_searchCombo = nullptr;
+    QComboBox* m_partitionCombo = nullptr;
     QComboBox* m_rangeSizeCombo = nullptr;
+    QComboBox* m_maxRangeCombo = nullptr;
+    QDoubleSpinBox* m_toleranceSpin = nullptr;
+    QCheckBox* m_deblockCheck = nullptr;
     QSpinBox* m_domainStepSpin = nullptr;
     QSpinBox* m_iterationsSpin = nullptr;
     QDoubleSpinBox* m_iterDelaySpin = nullptr;
