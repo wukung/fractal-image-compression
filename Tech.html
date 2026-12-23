@@ -86,6 +86,15 @@ th { color:var(--muted); white-space:nowrap; }
 <li><a href="#t9-verification">驗證</a></li>
 </ul>
 </li>
+<li><a href="#t10">T10 架構整理</a>
+<ul>
+<li><a href="#t10-problem">問題</a></li>
+<li><a href="#t10-method">作法</a></li>
+<li><a href="#t10-results">結果</a></li>
+<li><a href="#t10-decisions">決策</a></li>
+<li><a href="#t10-verification">驗證</a></li>
+</ul>
+</li>
 <li><a href="#issues">已知問題</a></li>
 <li><a href="#options">演算法選項</a></li>
 <li><a href="#history">歷程</a></li>
@@ -104,11 +113,12 @@ th { color:var(--muted); white-space:nowrap; }
 <tr><td>T2</td><td>CUDA：在 GPU 上完成 dot、symmetry 與 arg-min</td><td class="todo">待辦</td><td>不再把 <code>dotMatrix</code> 搬回 host；需要 NVIDIA 機器驗證</td></tr>
 <tr><td>T3</td><td>Metal：r=8 專用 kernel，依工作量切 command buffer</td><td class="todo">待辦</td><td>加快 r=8，改善取消與進度的反應；需要 Mac 驗證</td></tr>
 <tr><td><a href="#t4">T4</a></td><td>分類搜尋（fast 模式）</td><td class="done">完成</td><td>比 T1 再快 4.3–5.1 倍，PSNR 降 0.06–0.09 dB</td></tr>
-<tr><td>T5</td><td>重新評估 <code>Auto</code> 是否優先選 BLAS</td><td class="todo">待辦</td><td>T1 之後 CPU kernel 可能已快過 Accelerate 或 oneMKL，尚未量測</td></tr>
+<tr><td>T5</td><td>重新評估 <code>Auto</code> 是否優先選 BLAS</td><td class="todo">部分完成</td><td>Accelerate 已量測，見 <a href="#t10-results">T10</a>：range 4 輸給 CPU，range 8 以上勝出。oneMKL 尚未量測</td></tr>
 <tr><td><a href="#t6">T6</a></td><td>Decode 平行化</td><td class="done">完成</td><td>完整 decode 快 2.2–3.2 倍，GUI 播放每格快約 6 倍，像素完全相同</td></tr>
 <tr><td>T7</td><td>GUI 把 decode 移出主執行緒</td><td class="todo">待辦</td><td>大圖一次跑完所有迭代時，介面仍會停住約 0.4 秒</td></tr>
 <tr><td><a href="#t8">T8</a></td><td>可插拔搜尋策略（<code>IDomainSearcher</code>）</td><td class="done">完成</td><td>新增 <code>norm-pruned</code>（精確）與 <code>fisher</code>（啟發式），CLI 用 <code>--search</code> 選擇</td></tr>
 <tr><td><a href="#t9">T9</a></td><td>所有分支合併回 <code>main</code></td><td class="done">完成</td><td>兩套搜尋選項統一成 <code>SearchStrategy</code>，保留雙方的效能與修正</td></tr>
+<tr><td><a href="#t10">T10</a></td><td>架構整理：搜尋介面與 <code>Codec.cpp</code> 拆分</td><td class="done">完成</td><td>加一種策略只需一個類別與一列註冊；<code>norm-pruned</code> 與 <code>fisher</code> 快約 2 倍</td></tr>
 </tbody></table></div>
 
 <h2 id="t1">T1　CPU 搜尋重寫（2026-12-22）</h2>
@@ -274,7 +284,7 @@ th { color:var(--muted); white-space:nowrap; }
 </ul>
 
 <h2 id="t8">T8　可插拔搜尋策略（2026-12-23）</h2>
-<p>在 <code>main</code> 上與 T1、T4、T6 平行開發：把 domain 的分類、排序與剪枝抽成 <code>IDomainSearcher</code>，並加入兩種策略。原始設計、檔案清單與 Linux 上的實測，保留在 <a href="Tech-domain-searcher.html">可插拔式 Domain Pool 搜尋架構</a>。</p>
+<p>在 <code>main</code> 上與 T1、T4、T6 平行開發：把 domain 的分類、排序與剪枝抽成 <code>IDomainSearcher</code>，並加入兩種策略。原始設計、檔案清單與 Linux 上的實測，保留在 <a href="Tech-domain-searcher.html">可插拔式 Domain Pool 搜尋架構</a>。介面與實作已由 <a href="#t10">T10</a> 取代。</p>
 
 <h2 id="t9">T9　分支合併（2026-12-23）</h2>
 <h3 id="t9-problem">問題</h3>
@@ -312,6 +322,61 @@ th { color:var(--muted); white-space:nowrap; }
 <li>Claude Opus 5.5 headless review：沒有 Critical 或 Major。修正 1 項 Medium（BLAS 的展開 pool 超過記憶體上限時，改退回只需約 1/8 記憶體的 CPU 搜尋，而不是失敗）與 2 項 Minor（進度回報恢復每 16 個 block 一次；播放中斷時釋放影像 buffer）。</li>
 </ul>
 
+<h2 id="t10">T10　架構整理（2026-12-23）</h2>
+<h3 id="t10-problem">問題</h3>
+<ul>
+<li>CPU 上有兩套搜尋。<code>IDomainSearcher</code> 綁定展開 8 份的 pool，一次只查一個 range，享受不到 T1 的 panel kernel。</li>
+<li><code>fisher</code> 與 <code>fast</code> 各寫一份，但前者就是後者只比一種排序的特例：先轉到標準方向再比 3 類，與直接比 24 類，選出的候選相同。</li>
+<li>新增一種策略要改 5 個函式，外加 CLI 的說明文字。</li>
+<li><code>Codec.cpp</code> 超過 1,100 行，混合編碼、解碼、色彩轉換與檔案格式。</li>
+</ul>
+<h3 id="t10-method">作法</h3>
+<div class="scroll"><table>
+<thead><tr><th>模組</th><th>責任</th></tr></thead>
+<tbody>
+<tr><td><code>Encoder.cpp</code></td><td>檢查參數、切 plane、選 backend 與退回 CPU</td></tr>
+<tr><td><code>Decoder.cpp</code></td><td>迭代解碼與 PSNR</td></tr>
+<tr><td><code>ColorConvert</code></td><td>RGB 與 YCbCr 4:2:0 互轉</td></tr>
+<tr><td><code>FicFormat.cpp</code></td><td>讀寫 <code>.fic</code></td></tr>
+<tr><td><code>DomainSearch</code></td><td><code>IDomainSearcher</code> 介面、各策略與唯一的註冊表</td></tr>
+<tr><td><code>CpuDomainSearch</code></td><td>compact pool 與 SIMD panel kernel</td></tr>
+<tr><td><code>backends/CpuBackend</code></td><td>把任意一組 range block 分批交給 searcher</td></tr>
+<tr><td><code>DomainPool</code></td><td>展開的 pool，只剩 BLAS 與 CUDA 使用</td></tr>
+</tbody></table></div>
+<p>searcher 現在自己建立並持有 compact pool，一次查一批 range。<code>norm-pruned</code> 把 domain 依對比由高到低排進 panel，剩下的 domain 對比都太低時就停止。對外的 <code>Codec.h</code> 不變。</p>
+<h3 id="t10-results">結果</h3>
+<p>M1 Pro、10 threads，boat 512² 灰階、4 / 4，各跑一次。</p>
+<div class="scroll"><table>
+<thead><tr><th>策略</th><th class="n">之前</th><th class="n">之後</th><th class="n">PSNR 之前</th><th class="n">PSNR 之後</th></tr></thead>
+<tbody>
+<tr><td>exhaustive</td><td class="n">656 ms</td><td class="n">660 ms</td><td class="n">35.30 dB</td><td class="n">35.30 dB</td></tr>
+<tr><td>norm-pruned</td><td class="n">870 ms</td><td class="n">441 ms</td><td class="n">35.30 dB</td><td class="n">35.30 dB</td></tr>
+<tr><td>fisher</td><td class="n">132 ms</td><td class="n">71 ms</td><td class="n">34.98 dB</td><td class="n">34.99 dB</td></tr>
+<tr><td>fast</td><td class="n">132 ms</td><td class="n">134 ms</td><td class="n">35.24 dB</td><td class="n">35.24 dB</td></tr>
+</tbody></table></div>
+<p>順便量測 T5。lena 512² RGB，各跑一次：</p>
+<div class="scroll"><table>
+<thead><tr><th>range / step</th><th class="n">CPU</th><th class="n">Accelerate</th></tr></thead>
+<tbody>
+<tr><td>4 / 4</td><td class="n">1.97 s</td><td class="n">3.12 s</td></tr>
+<tr><td>8 / 4</td><td class="n">1.36 s</td><td class="n">0.75 s</td></tr>
+<tr><td>8 / 8</td><td class="n">0.35 s</td><td class="n">0.19 s</td></tr>
+<tr><td>16 / 8</td><td class="n">0.29 s</td><td class="n">0.10 s</td></tr>
+</tbody></table></div>
+<h3 id="t10-decisions">決策</h3>
+<div class="scroll"><table>
+<thead><tr><th>決策</th><th>理由與代價</th></tr></thead>
+<tbody>
+<tr><td>刪除舊的逐一搜尋與 AVX2 掃描迴圈</td><td>panel kernel 全面取代。<code>fisher</code> 候選少於 1,024 個時改為全搜，小圖品質略升。</td></tr>
+<tr><td><code>Auto</code> 的順序不變</td><td>range 4 以 CPU 較快，range 8 以上以 Accelerate 較快，沒有單一答案。Mac 的 <code>Auto</code> 本來就選 Metal。oneMKL 仍未量測。</td></tr>
+<tr><td>不拆 <code>MainWindow</code></td><td>檔案雖長但職責單一，拆分不會讓後續功能更容易加入。</td></tr>
+</tbody></table></div>
+<h3 id="t10-verification">驗證</h3>
+<ul>
+<li>每種策略都以回傳的 domain、symmetry 與 scale 重算誤差，並與全搜比較。<code>norm-pruned</code> 另外驗證誤差與全搜相同。影像刻意混合 4 種對比，確保提早停止的路徑會執行。</li>
+<li>Claude Opus 5.5 headless review：搬移的程式逐段比對無誤，停止條件確認為精確，沒有 Medium 以上的問題。依建議補強兩個測試：重排時逐欄檢查；在應被略過的 domain 埋入「一比就會贏」的假資料，證明搜尋真的提早停止。</li>
+</ul>
+
 <h2 id="issues">已知問題</h2>
 <p>以下由程式碼分析得出，尚未在對應硬體上量測。</p>
 <div class="scroll"><table>
@@ -338,7 +403,8 @@ th { color:var(--muted); white-space:nowrap; }
 <div class="scroll"><table>
 <thead><tr><th>日期</th><th>Commit</th><th>內容</th></tr></thead>
 <tbody>
-<tr><td>2026-12-23</td><td>merge</td><td>T9：<code>feature/parallel-decode</code> 合併回 <code>main</code></td></tr>
+<tr><td>2026-12-23</td><td><code>refactor/architecture</code></td><td>T10：架構整理</td></tr>
+<tr><td>2026-12-23</td><td><code>2f11a20</code></td><td>T9：<code>feature/parallel-decode</code> 合併回 <code>main</code></td></tr>
 <tr><td>2026-12-23</td><td><code>d273510</code></td><td>修正平坦區塊解碼、Metal 反應速度與記憶體安全</td></tr>
 <tr><td>2026-12-23</td><td><code>b3f267a</code></td><td>拆分 <code>Codec.cpp</code> 的平台 backend 與共用 <code>DomainPool</code></td></tr>
 <tr><td>2026-12-23</td><td><code>429b902</code></td><td>T8：可插拔搜尋策略</td></tr>

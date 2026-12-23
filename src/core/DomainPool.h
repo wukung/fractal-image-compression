@@ -2,7 +2,6 @@
 
 #include "core/BlockOps.h"
 #include "core/Codec.h"
-#include "core/DomainSearch.h"
 #include "core/Parallel.h"
 #include "core/Types.h"
 
@@ -15,7 +14,20 @@
 
 namespace fic::detail {
 
-using fic::DomainPool;
+// Expanded domain pool for the matrix (BLAS/CUDA) backends, which need all 8
+// symmetries as rows of one contiguous matrix. The CPU search uses the smaller
+// CompactDomainPool instead.
+struct DomainPool {
+    int blockSize = 0;
+    int blockLen = 0;
+    int entryCount = 0;
+    std::vector<std::uint16_t> domainX;
+    std::vector<std::uint16_t> domainY;
+    std::vector<std::uint8_t> symmetry;
+    std::vector<float> means;          // Size: entryCount
+    std::vector<float> normSq;         // Size: entryCount
+    std::vector<float> centeredPixels; // Contiguous 1D array: entryCount * blockLen
+};
 
 // Evaluates a single domain entry dot-product against a centered range block
 // and updates (bestError, best) if it improves the fit.

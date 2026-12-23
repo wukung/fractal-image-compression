@@ -49,10 +49,11 @@ bool parseRawSpec(const QString& spec, int& width, int& height, int& channels) {
 }
 
 void printUsage() {
+    const std::string search = fic::searchStrategyKeyList("|");
     std::cerr
         << "Usage: fic_cli --hwinfo\n"
-        << "       fic_cli [--ycbcr] [--fast] [--backend <auto|cpu|metal|apple|nvidia|intel>] [--search <exhaustive|norm-pruned|fisher|fast>] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
-        << "       fic_cli [--ycbcr] [--fast] [--backend <auto|cpu|metal|apple|nvidia|intel>] [--search <exhaustive|norm-pruned|fisher|fast>] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n";
+        << "       fic_cli [--ycbcr] [--fast] [--backend <auto|cpu|metal|apple|nvidia|intel>] [--search <" << search << ">] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
+        << "       fic_cli [--ycbcr] [--fast] [--backend <auto|cpu|metal|apple|nvidia|intel>] [--search <" << search << ">] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n";
 }
 
 void printHardwareInfo() {
@@ -104,7 +105,7 @@ int main(int argc, char* argv[]) {
             argIdx += 2;
         } else if (arg == "--search") {
             if (argIdx + 1 >= argc || !fic::parseSearchStrategyKey(argv[argIdx + 1], requestedSearch)) {
-                std::cerr << "Invalid search strategy (expected exhaustive, norm-pruned, fisher, or fast).\n";
+                std::cerr << "Invalid search strategy (expected one of: " << fic::searchStrategyKeyList(", ") << ").\n";
                 printUsage();
                 return 1;
             }
