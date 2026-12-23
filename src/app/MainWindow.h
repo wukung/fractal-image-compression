@@ -60,6 +60,7 @@ private:
     void startDecodeAnimation(int totalIters, qint64 encodeMs);
     void finishDecodeAnimationImmediately();
     void stopDecodeAnimation();
+    void failDecode();
     void updateDecodeMetrics(double psnr, qint64 decodeMs, bool finalStep);
     void setColorModeCombo(fic::ColorSpace mode);
     [[nodiscard]] fic::ColorSpace currentColorSpace() const;

@@ -70,6 +70,7 @@ inline Image toImage(const QImage& input, ColorMode mode) {
 }
 
 // Strictly accepts 1-channel (grayscale) or 3-channel (planar RGB) images.
+// Returns a null QImage for other input or if Qt cannot allocate the pixels.
 inline QImage toQImage(const Image& image) {
     if (!image.hasValidShape()) {
         return {};
@@ -81,6 +82,9 @@ inline QImage toQImage(const Image& image) {
     if (image.channelCount() == 1) {
         const GrayImage& gray = image.channels[0];
         QImage out(w, h, QImage::Format_Grayscale8);
+        if (out.isNull()) {
+            return {};
+        }
         for (int y = 0; y < h; ++y) {
             uchar* line = out.scanLine(y);
             for (int x = 0; x < w; ++x) {
@@ -92,6 +96,9 @@ inline QImage toQImage(const Image& image) {
 
     if (image.channelCount() == 3) {
         QImage out(w, h, QImage::Format_RGB888);
+        if (out.isNull()) {
+            return {};
+        }
         for (int y = 0; y < h; ++y) {
             uchar* line = out.scanLine(y);
             for (int x = 0; x < w; ++x) {

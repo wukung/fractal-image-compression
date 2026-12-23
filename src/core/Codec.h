@@ -26,7 +26,8 @@ public:
     // Advances the internal planes by one fixed-point iteration.
     bool stepOne();
 
-    // Returns the current full-resolution image (converting YCbCr 4:2:0 to RGB if needed).
+    // Returns the current full-resolution image (converting YCbCr 4:2:0 to RGB if needed),
+    // or an empty image if the decoder is invalid or memory is exhausted.
     [[nodiscard]] Image currentImage() const;
 
     // Resets all planes back to mid-gray (128) and iteration to 0.
@@ -43,11 +44,14 @@ private:
 
 // Encodes a 1-channel (grayscale) or 3-channel (planar RGB / YCbCr 4:2:0) image
 // using a precomputed 1D domain block pool per plane (space-for-time optimization).
+// Returns an empty image on failure or cancellation; errorOut, when provided,
+// receives the failure reason and stays empty on cancellation.
 CompressedImage encode(
     const Image& input,
     const CompressionParams& params,
     const ProgressCallback& onProgress = nullptr,
-    const std::atomic<bool>* cancelFlag = nullptr);
+    const std::atomic<bool>* cancelFlag = nullptr,
+    std::string* errorOut = nullptr);
 
 // Reconstructs a multi-channel image via iterative fixed-point decoding.
 Image decode(

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -28,6 +29,8 @@ struct alignas(4) GpuParams {
     uint32_t countY;
     uint32_t countD;
     uint32_t blockOffset;
+    uint32_t domainStart;
+    uint32_t domainEnd;
     float maxScale;
     float varianceEpsilon;
 };
@@ -43,7 +46,16 @@ struct alignas(4) GpuBlockTransform {
     float offset;
 };
 
+// Best match so far for one range block, carried across domain segments.
+struct GpuSearchState {
+    float bestScore;
+    uint32_t bestDIdx;
+    uint32_t bestSym;
+    float bestScale;
+};
+
 static_assert(sizeof(GpuBlockTransform) == 16, "GpuBlockTransform layout must match Metal shader.");
+static_assert(sizeof(GpuSearchState) == 16, "GpuSearchState layout must match Metal shader.");
 
 std::string nsStringToStd(NSString* str, const char* fallback) {
     if (!str) {
@@ -70,6 +82,8 @@ struct GpuParams {
     uint countY;
     uint countD;
     uint blockOffset;
+    uint domainStart;
+    uint domainEnd;
     float maxScale;
     float varianceEpsilon;
 };
@@ -83,6 +97,14 @@ struct GpuBlockTransform {
     uchar pad2;
     float scale;
     float offset;
+};
+
+// Best match so far for one range block, carried across domain segments.
+struct GpuSearchState {
+    float bestScore;
+    uint bestDIdx;
+    uint bestSym;
+    float bestScale;
 };
 
 inline void applySymmetry(uint sym, uint x, uint y, uint n, thread uint& ox, thread uint& oy) {
@@ -123,6 +145,7 @@ kernel void buildDomainPool(
 
     float tmp[256];
     float sum = 0.0f;
+    float sumC = 0.0f;
     for (uint y = 0u; y < r; ++y) {
         const uint sy0 = (dy + y * 2u) * w;
         const uint sy1 = sy0 + w;
@@ -134,17 +157,25 @@ kernel void buildDomainPool(
                 pixels[sy1 + sx] +
                 pixels[sy1 + sx + 1u]);
             tmp[y * r + x] = avg;
-            sum += avg;
+            const float yk = avg - sumC;
+            const float tk = sum + yk;
+            sumC = (tk - sum) - yk;
+            sum = tk;
         }
     }
     const float mean = sum / float(len);
 
     float nSq = 0.0f;
+    float nSqC = 0.0f;
     device half* dst = domainCentered + size_t(dIdx) * size_t(len);
     for (uint i = 0u; i < len; ++i) {
         const float v = tmp[i] - mean;
         dst[i] = half(v);
-        nSq += v * v;
+        const float sq = v * v;
+        const float yk = sq - nSqC;
+        const float tk = nSq + yk;
+        nSqC = (tk - nSq) - yk;
+        nSq = tk;
     }
 
     domainMeans[dIdx] = mean;
@@ -185,6 +216,7 @@ kernel void searchBestDomainR4(
     device const float* domainNormSq [[buffer(3)]],
     device GpuBlockTransform* outTransforms [[buffer(4)]],
     constant GpuParams& p [[buffer(5)]],
+    device GpuSearchState* searchState [[buffer(6)]],
     uint localTid [[thread_position_in_grid]])
 {
     const uint bIdx = p.blockOffset + localTid;
@@ -250,12 +282,18 @@ kernel void searchBestDomainR4(
     uint bestDIdx = 0u;
     uchar bestSym = 0u;
     float bestScale = 0.0f;
+    if (p.domainStart > 0u) {
+        const GpuSearchState prev = searchState[localTid];
+        bestScore = prev.bestScore;
+        bestDIdx = prev.bestDIdx;
+        bestSym = uchar(prev.bestSym);
+        bestScale = prev.bestScale;
+    }
 
-    const uint countD = p.countD;
     const float maxScale = p.maxScale;
     const float varEps = p.varianceEpsilon;
 
-    for (uint e = 0u; e < countD; ++e) {
+    for (uint e = p.domainStart; e < p.domainEnd; ++e) {
         const float dNormSq = domainNormSq[e];
         if (dNormSq <= varEps) {
             continue;
@@ -293,6 +331,16 @@ kernel void searchBestDomainR4(
                    dNormSq, invDNormSq, maxScale, e, 7u, bestScore, bestDIdx, bestSym, bestScale);
     }
 
+    if (p.domainEnd < p.countD) {
+        GpuSearchState next;
+        next.bestScore = bestScore;
+        next.bestDIdx = bestDIdx;
+        next.bestSym = uint(bestSym);
+        next.bestScale = bestScale;
+        searchState[localTid] = next;
+        return;
+    }
+
     const uint ix = bestDIdx % p.countX;
     const uint iy = bestDIdx / p.countX;
     out.domainX = ushort(ix * p.domainStep);
@@ -314,6 +362,7 @@ kernel void searchBestDomainGeneric(
     device const float* domainNormSq [[buffer(3)]],
     device GpuBlockTransform* outTransforms [[buffer(4)]],
     constant GpuParams& p [[buffer(5)]],
+    device GpuSearchState* searchState [[buffer(6)]],
     uint localTid [[thread_position_in_grid]])
 {
     const uint bIdx = p.blockOffset + localTid;
@@ -331,21 +380,30 @@ kernel void searchBestDomainGeneric(
 
     float rCentered[256];
     float rSum = 0.0f;
+    float rSumC = 0.0f;
     for (uint y = 0u; y < r; ++y) {
         const uint row = (ry + y) * w + rx;
         for (uint x = 0u; x < r; ++x) {
             const float v = pixels[row + x];
             rCentered[y * r + x] = v;
-            rSum += v;
+            const float yk = v - rSumC;
+            const float tk = rSum + yk;
+            rSumC = (tk - rSum) - yk;
+            rSum = tk;
         }
     }
     const float rMean = rSum / float(len);
 
     float rNormSq = 0.0f;
+    float rNormC = 0.0f;
     for (uint i = 0u; i < len; ++i) {
         const float v = rCentered[i] - rMean;
         rCentered[i] = v;
-        rNormSq += v * v;
+        const float sq = v * v;
+        const float yk = sq - rNormC;
+        const float tk = rNormSq + yk;
+        rNormC = (tk - rNormSq) - yk;
+        rNormSq = tk;
     }
 
     GpuBlockTransform out;
@@ -366,12 +424,18 @@ kernel void searchBestDomainGeneric(
     uint bestDIdx = 0u;
     uchar bestSym = 0u;
     float bestScale = 0.0f;
+    if (p.domainStart > 0u) {
+        const GpuSearchState prev = searchState[localTid];
+        bestScore = prev.bestScore;
+        bestDIdx = prev.bestDIdx;
+        bestSym = uchar(prev.bestSym);
+        bestScale = prev.bestScale;
+    }
 
-    const uint countD = p.countD;
     const float maxScale = p.maxScale;
     const float varEps = p.varianceEpsilon;
 
-    for (uint e = 0u; e < countD; ++e) {
+    for (uint e = p.domainStart; e < p.domainEnd; ++e) {
         const float dNormSq = domainNormSq[e];
         if (dNormSq <= varEps) {
             continue;
@@ -391,6 +455,16 @@ kernel void searchBestDomainGeneric(
             }
             updateBest(dotv, dNormSq, invDNormSq, maxScale, e, uchar(sym), bestScore, bestDIdx, bestSym, bestScale);
         }
+    }
+
+    if (p.domainEnd < p.countD) {
+        GpuSearchState next;
+        next.bestScore = bestScore;
+        next.bestDIdx = bestDIdx;
+        next.bestSym = uint(bestSym);
+        next.bestScale = bestScale;
+        searchState[localTid] = next;
+        return;
     }
 
     const uint ix = bestDIdx % p.countX;
@@ -434,7 +508,20 @@ struct MetalState {
 
             NSError* err = nil;
             NSString* src = [NSString stringWithUTF8String:kMetalShaderSource];
+            // Fast math (the Metal default) would optimize away the compensated
+            // summation that keeps flat blocks below varianceEpsilon.
             MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+            if (@available(macOS 15.0, *)) {
+                opts.mathMode = MTLMathModeSafe;
+            } else
+#endif
+            {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+            }
             id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&err];
             if (!lib) {
                 initError = err ? nsStringToStd([err localizedDescription], "Failed to compile Metal shader library.")
@@ -614,46 +701,81 @@ bool encodePlaneMetalImpl(
             (rangeSize == 4) ? 128 : 64,
             searchPso.maxTotalThreadsPerThreadgroup);
 
-        // Process in large chunks so progress updates and cancellation remain responsive
-        // while keeping GPU utilization high.
-        const int chunkSize = (onProgress || cancelFlag)
-            ? std::min(totalBlocks, std::max(4096, totalBlocks / 4))
-            : totalBlocks;
+        // Keep enough range blocks in flight to saturate the GPU, and split the
+        // domain scan into segments sized from measured time. Each command buffer
+        // then stays short regardless of image size, so cancellation is responsive
+        // and the macOS GPU watchdog is never triggered.
+        constexpr int kMaxBlocksPerDispatch = 16384;
+        constexpr double kTargetSeconds = 0.1;
+        constexpr double kMaxGrowth = 4.0;
+        constexpr std::uint64_t kInitialPixelOps = 1ull << 28;
+        const int chunkSize = std::min(totalBlocks, kMaxBlocksPerDispatch);
+
+        id<MTLBuffer> stateBuf = [state.device
+            newBufferWithLength:static_cast<std::size_t>(chunkSize) * sizeof(GpuSearchState)
+                        options:MTLResourceStorageModePrivate];
+        if (!stateBuf) {
+            if (errorOut) *errorOut = "Failed to allocate Metal buffers.";
+            return false;
+        }
+
+        // Budget in range-domain pairs per command buffer, adapted after each one.
+        double pairBudget = static_cast<double>(kInitialPixelOps / blockLen);
 
         for (int offset = 0; offset < totalBlocks; offset += chunkSize) {
-            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                outTransforms.clear();
-                return true;
-            }
             const int count = std::min(chunkSize, totalBlocks - offset);
             params.blockOffset = static_cast<uint32_t>(offset);
 
-            id<MTLCommandBuffer> cmd = [state.queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-            [enc setComputePipelineState:searchPso];
-            [enc setBuffer:pixelBuf offset:0 atIndex:0];
-            [enc setBuffer:centeredBuf offset:0 atIndex:1];
-            [enc setBuffer:meansBuf offset:0 atIndex:2];
-            [enc setBuffer:normSqBuf offset:0 atIndex:3];
-            [enc setBuffer:outBuf offset:0 atIndex:4];
-            [enc setBytes:&params length:sizeof(params) atIndex:5];
-
-            [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(count), 1, 1)
-           threadsPerThreadgroup:MTLSizeMake(searchTgSize, 1, 1)];
-            [enc endEncoding];
-            [cmd commit];
-            [cmd waitUntilCompleted];
-            if (cmd.status != MTLCommandBufferStatusCompleted) {
-                if (errorOut) {
-                    *errorOut = cmd.error
-                        ? nsStringToStd([cmd.error localizedDescription], "searchBestDomain command buffer failed.")
-                        : "searchBestDomain command buffer failed.";
+            for (std::uint32_t domStart = 0; domStart < countD; ) {
+                if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                    outTransforms.clear();
+                    return true;
                 }
-                return false;
-            }
+                const std::uint32_t remaining = countD - domStart;
+                const std::uint32_t domCount = static_cast<std::uint32_t>(
+                    std::clamp(pairBudget / count, 1.0, static_cast<double>(remaining)));
+                params.domainStart = domStart;
+                params.domainEnd = domStart + domCount;
 
-            if (onProgress) {
-                onProgress(offset + count, totalBlocks);
+                @autoreleasepool {
+                    const auto startTime = std::chrono::steady_clock::now();
+                    id<MTLCommandBuffer> cmd = [state.queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                    [enc setComputePipelineState:searchPso];
+                    [enc setBuffer:pixelBuf offset:0 atIndex:0];
+                    [enc setBuffer:centeredBuf offset:0 atIndex:1];
+                    [enc setBuffer:meansBuf offset:0 atIndex:2];
+                    [enc setBuffer:normSqBuf offset:0 atIndex:3];
+                    [enc setBuffer:outBuf offset:0 atIndex:4];
+                    [enc setBytes:&params length:sizeof(params) atIndex:5];
+                    [enc setBuffer:stateBuf offset:0 atIndex:6];
+
+                    [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(count), 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(searchTgSize, 1, 1)];
+                    [enc endEncoding];
+                    [cmd commit];
+                    [cmd waitUntilCompleted];
+                    if (cmd.status != MTLCommandBufferStatusCompleted) {
+                        if (errorOut) {
+                            *errorOut = cmd.error
+                                ? nsStringToStd([cmd.error localizedDescription], "searchBestDomain command buffer failed.")
+                                : "searchBestDomain command buffer failed.";
+                        }
+                        return false;
+                    }
+
+                    const double seconds = std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - startTime).count();
+                    const double pairs = static_cast<double>(count) * domCount;
+                    pairBudget = pairs * std::min(kMaxGrowth, kTargetSeconds / std::max(seconds, 1e-6));
+                }
+
+                domStart += domCount;
+                if (onProgress) {
+                    // Interpolate within the chunk so slow chunks still show progress.
+                    const auto done = static_cast<int>(static_cast<std::uint64_t>(count) * domStart / countD);
+                    onProgress(offset + done, totalBlocks);
+                }
             }
         }
 

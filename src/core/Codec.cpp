@@ -9,9 +9,12 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <new>
 #include <optional>
 #include <vector>
 
@@ -20,9 +23,13 @@ namespace {
 
 using detail::applySymmetry;
 using detail::downsampleDomain;
-using detail::kVarianceEpsilon;
 
 constexpr char kMagic[4] = {'F', 'I', 'C', '1'};
+
+std::filesystem::path pathFromUtf8(const std::string& utf8Path) {
+    const auto* ptr = reinterpret_cast<const char8_t*>(utf8Path.data());
+    return std::filesystem::path(std::u8string(ptr, ptr + utf8Path.size()));
+}
 constexpr std::uint32_t kFormatVersionV1 = 1;
 constexpr std::uint32_t kFormatVersionV2 = 2;
 constexpr std::uint32_t kFormatVersionV3 = 3;
@@ -207,7 +214,8 @@ std::vector<BlockTransform> encodePlane(
     float maxScale,
     const ProgressCallback& onProgress,
     const std::atomic<bool>* cancelFlag,
-    ComputeBackend* backendUsedOut) {
+    ComputeBackend* backendUsedOut,
+    std::string* errorOut) {
 
     const int gridW = input.width / r;
     const int gridH = input.height / r;
@@ -251,7 +259,11 @@ std::vector<BlockTransform> encodePlane(
     }
 
     // 2. Shared 1D DomainPool for BLAS/GEMM and portable CPU backends.
-    const detail::DomainPool pool = detail::buildDomainPool(input, r, step);
+    // Pluggable searchers may keep their own reordered copy of the pool, so
+    // reserve half of the budget for it.
+    const std::size_t memoryBudget = detail::domainMemoryBudgetBytes();
+    const detail::DomainPool pool = detail::buildDomainPool(
+        input, r, step, usePluggableSearcher ? memoryBudget / 2 : memoryBudget, errorOut);
     if (pool.entryCount <= 0) {
         return {};
     }
@@ -516,28 +528,28 @@ bool readTransforms(
     return true;
 }
 
-} // namespace
-
-CompressedImage encode(
+CompressedImage encodeImpl(
     const Image& input,
     const CompressionParams& params,
     const ProgressCallback& onProgress,
-    const std::atomic<bool>* cancelFlag) {
+    const std::atomic<bool>* cancelFlag,
+    std::string* errorOut) {
+
+    if (errorOut) errorOut->clear();
+    const auto fail = [errorOut](const char* message) {
+        if (errorOut) *errorOut = message;
+        return CompressedImage{};
+    };
 
     if (!input.hasValidShape()) {
-        return {};
+        return fail("Invalid input image.");
     }
 
-    if (params.rangeSize < 2
-        || params.rangeSize > std::numeric_limits<int>::max() / 2
-        || !std::isfinite(params.maxScale)) {
-        return {};
+    if (params.rangeSize < 2 || params.rangeSize > kMaxRangeSize || !std::isfinite(params.maxScale)) {
+        return fail("Invalid compression parameters.");
     }
 
     const int r = params.rangeSize;
-    if (r > std::numeric_limits<int>::max() / r) {
-        return {};
-    }
     const int d = r * 2;
     const int step = std::max(1, params.domainStep);
     const float maxScale = std::clamp(params.maxScale, 0.0f, 1.5f);
@@ -548,18 +560,19 @@ CompressedImage encode(
         ? ColorSpace::Grayscale
         : (useYCbCr420 ? ColorSpace::YCbCr420 : ColorSpace::Rgb);
 
-    if (useYCbCr420 && r > std::numeric_limits<int>::max() / 4) {
-        return {};
-    }
-
     const int alignLuma = useYCbCr420 ? (r * 2) : r;
     const int minLuma = useYCbCr420 ? (d * 2) : d;
     if (input.width() < minLuma || input.height() < minLuma) {
-        return {};
+        return fail(useYCbCr420
+            ? "Image is too small for YCbCr 4:2:0 at this range size; try RGB."
+            : "Image is too small for the selected range size.");
     }
 
     const int outW = (input.width() / alignLuma) * alignLuma;
     const int outH = (input.height() / alignLuma) * alignLuma;
+    if (!isWithinCodecLimits(outW, outH, r)) {
+        return fail("Image exceeds the maximum supported dimensions.");
+    }
 
     CompressedImage result;
     result.width = outW;
@@ -606,7 +619,7 @@ CompressedImage encode(
         const std::size_t chBlocks = result.expectedBlocksForChannel(ch);
         if (chBlocks == 0
             || totalBlocksSize > static_cast<std::size_t>(std::numeric_limits<int>::max()) - chBlocks) {
-            return {};
+            return fail("Image has an unsupported number of range blocks.");
         }
         totalBlocksSize += chBlocks;
     }
@@ -634,8 +647,11 @@ CompressedImage encode(
 
         ComputeBackend channelBackend = requestedResolved;
         auto transforms = encodePlane(
-            *planes[ch], params, r, step, maxScale, channelProgress, cancelFlag, &channelBackend);
+            *planes[ch], params, r, step, maxScale, channelProgress, cancelFlag, &channelBackend, errorOut);
         if (transforms.empty()) {
+            if (errorOut && errorOut->empty() && !detail::isCancelled(cancelFlag)) {
+                *errorOut = "The compute backend failed to encode the image.";
+            }
             return {};
         }
         if (channelBackend == ComputeBackend::Cpu && result.backendUsed != ComputeBackend::Cpu) {
@@ -648,12 +664,40 @@ CompressedImage encode(
     return result;
 }
 
+} // namespace
+
+CompressedImage encode(
+    const Image& input,
+    const CompressionParams& params,
+    const ProgressCallback& onProgress,
+    const std::atomic<bool>* cancelFlag,
+    std::string* errorOut) {
+
+    // The domain pool budget is based on total physical memory, so allocations
+    // can still fail when less is actually available.
+    try {
+        return encodeImpl(input, params, onProgress, cancelFlag, errorOut);
+    } catch (const std::bad_alloc&) {
+        if (errorOut) {
+            *errorOut = "Not enough memory to encode the image; use a larger domain step or a smaller image.";
+        }
+        return {};
+    }
+}
+
 Decoder::Decoder(const CompressedImage& compressed)
-    : m_compressed(compressed)
-    , m_valid(compressed.hasValidShape()) {
+    : m_valid(compressed.hasValidShape()) {
     if (m_valid) {
-        m_scratch.resize(static_cast<std::size_t>(m_compressed.rangeSize) * m_compressed.rangeSize);
-        reset();
+        try {
+            m_compressed = compressed;
+            m_scratch.resize(static_cast<std::size_t>(m_compressed.rangeSize) * m_compressed.rangeSize);
+            reset();
+        } catch (const std::bad_alloc&) {
+            m_valid = false;
+            m_currentPlanes.clear();
+            m_nextPlanes.clear();
+            m_scratch.clear();
+        }
     }
 }
 
@@ -706,12 +750,16 @@ Image Decoder::currentImage() const {
     if (!m_valid) {
         return {};
     }
-    if (m_compressed.colorSpace == ColorSpace::YCbCr420) {
-        return yCbCr420ToRgb(m_currentPlanes[0], m_currentPlanes[1], m_currentPlanes[2]);
+    try {
+        if (m_compressed.colorSpace == ColorSpace::YCbCr420) {
+            return yCbCr420ToRgb(m_currentPlanes[0], m_currentPlanes[1], m_currentPlanes[2]);
+        }
+        Image result;
+        result.channels = m_currentPlanes;
+        return result;
+    } catch (const std::bad_alloc&) {
+        return {};
     }
-    Image result;
-    result.channels = m_currentPlanes;
-    return result;
 }
 
 Image decode(const CompressedImage& compressed, int iterations) {
@@ -790,7 +838,7 @@ bool saveCompressed(const CompressedImage& data, const std::string& path, std::s
         return false;
     }
 
-    std::ofstream out(path, std::ios::binary);
+    std::ofstream out(pathFromUtf8(path), std::ios::binary);
     if (!out) {
         if (errorOut) *errorOut = "Failed to open file for writing: " + path;
         return false;
@@ -864,6 +912,11 @@ bool saveCompressed(const CompressedImage& data, const std::string& path, std::s
         }
     }
 
+    out.flush();
+    ok = ok && !out.fail();
+    out.close();
+    ok = ok && !out.fail();
+
     if (!ok && errorOut) {
         *errorOut = "Write error while saving compressed file: " + path;
     }
@@ -871,7 +924,7 @@ bool saveCompressed(const CompressedImage& data, const std::string& path, std::s
 }
 
 bool loadCompressed(const std::string& path, CompressedImage& out, std::string* errorOut) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(pathFromUtf8(path), std::ios::binary);
     if (!in) {
         if (errorOut) *errorOut = "Failed to open file for reading: " + path;
         return false;
@@ -901,14 +954,12 @@ bool loadCompressed(const std::string& path, CompressedImage& out, std::string* 
         return false;
     }
 
-    // Validate uint32 header fields before casting to int or computing rangeSize * 2.
+    // Validate uint32 header fields before casting to int or allocating decoder planes.
     constexpr std::uint32_t kMaxInt = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
     if (rangeSize < 2
-        || rangeSize > kMaxInt / 2
+        || !isWithinCodecLimits(width, height, rangeSize)
         || domainStep == 0
         || domainStep > kMaxInt
-        || width > kMaxInt
-        || height > kMaxInt
         || domainSize != rangeSize * 2
         || width < domainSize
         || height < domainSize
@@ -954,8 +1005,7 @@ bool loadCompressed(const std::string& path, CompressedImage& out, std::string* 
         }
 
         if (ok && loaded.colorSpace == ColorSpace::YCbCr420) {
-            if (loaded.rangeSize > std::numeric_limits<int>::max() / 4
-                || loaded.width < loaded.domainSize * 2
+            if (loaded.width < loaded.domainSize * 2
                 || loaded.height < loaded.domainSize * 2
                 || (loaded.width % (loaded.rangeSize * 2)) != 0
                 || (loaded.height % (loaded.rangeSize * 2)) != 0) {

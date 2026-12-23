@@ -387,37 +387,48 @@ void MainWindow::onEncodeClicked() {
 
     m_worker = std::thread([this, inputCopy, params, decodeIters, jobGen]() {
         const auto t0 = std::chrono::steady_clock::now();
-        auto compressed = fic::encode(
-            inputCopy,
-            params,
-            [this, jobGen](int done, int total) {
-                const int pct = total > 0 ? static_cast<int>(100.0 * done / total) : 0;
-                QMetaObject::invokeMethod(this, [this, jobGen, pct, done, total]() {
-                    if (jobGen != m_jobGeneration) {
-                        return;
-                    }
-                    const int monotonicDone = std::max(m_lastCompletedBlocks, done);
-                    const int monotonicPct = std::max(m_progressBar->value(), pct);
-                    m_lastCompletedBlocks = monotonicDone;
-                    m_progressBar->setValue(monotonicPct);
-                    statusBar()->showMessage(
-                        QString("Encoding block %1 / %2 (%3%)").arg(monotonicDone).arg(total).arg(monotonicPct));
-                }, Qt::QueuedConnection);
-            },
-            &m_cancelRequested);
+        fic::CompressedImage compressed;
+        std::string encodeError;
+        try {
+            compressed = fic::encode(
+                inputCopy,
+                params,
+                [this, jobGen](int done, int total) {
+                    const int pct = total > 0 ? static_cast<int>(100.0 * done / total) : 0;
+                    QMetaObject::invokeMethod(this, [this, jobGen, pct, done, total]() {
+                        if (jobGen != m_jobGeneration) {
+                            return;
+                        }
+                        const int monotonicDone = std::max(m_lastCompletedBlocks, done);
+                        const int monotonicPct = std::max(m_progressBar->value(), pct);
+                        m_lastCompletedBlocks = monotonicDone;
+                        m_progressBar->setValue(monotonicPct);
+                        statusBar()->showMessage(
+                            QString("Encoding block %1 / %2 (%3%)").arg(monotonicDone).arg(total).arg(monotonicPct));
+                    }, Qt::QueuedConnection);
+                },
+                &m_cancelRequested,
+                &encodeError);
+        } catch (const std::exception& ex) {
+            encodeError = ex.what();
+        }
         const auto t1 = std::chrono::steady_clock::now();
 
-        if (m_cancelRequested.load() || compressed.empty()) {
+        if (!encodeError.empty() || m_cancelRequested.load() || compressed.empty()) {
             const bool wasCanceled = m_cancelRequested.load();
-            QMetaObject::invokeMethod(this, [this, jobGen, wasCanceled]() {
+            QMetaObject::invokeMethod(this, [this, jobGen, wasCanceled, encodeError]() {
                 if (jobGen != m_jobGeneration) {
                     return;
                 }
                 setBusy(false);
                 m_progressBar->setValue(0);
-                statusBar()->showMessage(wasCanceled
-                    ? "Canceled"
-                    : "Encoding failed (image may be too small for selected mode; try RGB)");
+                if (wasCanceled) {
+                    statusBar()->showMessage("Canceled");
+                } else {
+                    statusBar()->showMessage(encodeError.empty()
+                        ? QString("Encoding failed")
+                        : QString("Encoding failed: %1").arg(QString::fromStdString(encodeError)));
+                }
             }, Qt::QueuedConnection);
             return;
         }
@@ -487,9 +498,10 @@ void MainWindow::startDecodeAnimation(int totalIters, qint64 encodeMs) {
     m_lastEncodeMs = encodeMs;
     m_decodeTargetIters = std::max(1, totalIters);
     m_accumDecodeDuration = {};
+    m_decoder.reset(); // Release the previous planes before allocating new ones.
     m_decoder = std::make_unique<fic::Decoder>(m_compressed);
     if (!m_decoder->isValid()) {
-        m_decoder.reset();
+        failDecode();
         return;
     }
 
@@ -520,11 +532,19 @@ void MainWindow::finishDecodeAnimationImmediately() {
         }
     }
     const fic::Image decoded = m_decoder->currentImage();
+    if (decoded.empty()) {
+        failDecode();
+        return;
+    }
     const auto t1 = std::chrono::steady_clock::now();
     m_accumDecodeDuration += (t1 - t0);
 
     m_reconstructedImage = fic::qt::toQImage(decoded);
-    m_saveImgBtn->setEnabled(!m_reconstructedImage.isNull());
+    if (m_reconstructedImage.isNull()) {
+        failDecode();
+        return;
+    }
+    m_saveImgBtn->setEnabled(true);
     const double psnr = (m_sourceKind == SourceKind::Image && !m_sourceImage.empty())
         ? fic::computePsnr(m_sourceImage, decoded)
         : -1.0;
@@ -542,6 +562,18 @@ void MainWindow::stopDecodeAnimation() {
     }
 }
 
+// Drops the previous reconstruction too, so the preview and "Save Image" never
+// show a result that does not belong to the current m_compressed.
+void MainWindow::failDecode() {
+    stopDecodeAnimation();
+    m_decoder.reset();
+    m_reconstructedImage = QImage();
+    m_saveImgBtn->setEnabled(false);
+    m_metricsLabel->clear();
+    updateReconstructedPreview();
+    statusBar()->showMessage("Decoding failed: not enough memory for this image");
+}
+
 void MainWindow::onDecodeStepTick() {
     if (!m_decoder || !m_decoder->isValid()) {
         stopDecodeAnimation();
@@ -555,11 +587,19 @@ void MainWindow::onDecodeStepTick() {
         return;
     }
     const fic::Image decoded = m_decoder->currentImage();
+    if (decoded.empty()) {
+        failDecode();
+        return;
+    }
     const auto t1 = std::chrono::steady_clock::now();
     m_accumDecodeDuration += (t1 - t0);
 
     m_reconstructedImage = fic::qt::toQImage(decoded);
-    m_saveImgBtn->setEnabled(!m_reconstructedImage.isNull());
+    if (m_reconstructedImage.isNull()) {
+        failDecode();
+        return;
+    }
+    m_saveImgBtn->setEnabled(true);
     const double psnr = (m_sourceKind == SourceKind::Image && !m_sourceImage.empty())
         ? fic::computePsnr(m_sourceImage, decoded)
         : -1.0;

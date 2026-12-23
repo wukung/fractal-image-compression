@@ -90,12 +90,13 @@ bool encodePlaneBlas(
     std::vector<float> dotMatrix;
     dotMatrix.reserve(static_cast<std::size_t>(tileSize) * static_cast<std::size_t>(nTileSize));
 
-    for (int tileStart = 0; tileStart < totalBlocks; tileStart += tileSize) {
+    for (int tileStart = 0; tileStart < totalBlocks; ) {
         if (isCancelled(cancelFlag)) {
             return false;
         }
 
-        const int tileEnd = std::min(tileStart + tileSize, totalBlocks);
+        const int tileCount = std::min(tileSize, totalBlocks - tileStart);
+        const int tileEnd = tileStart + tileCount;
         activeBlockIndices.clear();
         int activeCount = 0;
 
@@ -116,14 +117,14 @@ bool encodePlaneBlas(
                 rMeans[activeCount] = mean;
                 rNormSq[activeCount] = normSq;
                 bestErrors[activeCount] = std::numeric_limits<float>::infinity();
-                bestTransforms[activeCount] = BlockTransform{};
+                bestTransforms[activeCount] = makeConstantTransform(mean);
                 activeBlockIndices.push_back(bIdx);
                 ++activeCount;
             }
         }
 
         if (activeCount > 0) {
-            for (int domStart = 0; domStart < pool.entryCount; domStart += nTileSize) {
+            for (int domStart = 0; domStart < pool.entryCount; ) {
                 if (isCancelled(cancelFlag)) {
                     return false;
                 }
@@ -188,20 +189,13 @@ bool encodePlaneBlas(
                 if (scanThreads <= 1 || domCount < 512) {
                     selectBest(0, activeCount);
                 } else {
-                    std::vector<std::thread> threads;
-                    threads.reserve(scanThreads);
                     const int chunk = (activeCount + scanThreads - 1) / scanThreads;
-                    for (int t = 0; t < scanThreads; ++t) {
+                    runWorkers((activeCount + chunk - 1) / chunk, [&](int t) {
                         const int rs = t * chunk;
-                        const int re = std::min(rs + chunk, activeCount);
-                        if (rs < re) {
-                            threads.emplace_back(selectBest, rs, re);
-                        }
-                    }
-                    for (auto& th : threads) {
-                        th.join();
-                    }
+                        selectBest(rs, std::min(rs + chunk, activeCount));
+                    });
                 }
+                domStart += domCount;
             }
 
             if (isCancelled(cancelFlag)) {
@@ -219,6 +213,7 @@ bool encodePlaneBlas(
         if (onProgress) {
             onProgress(tileEnd, totalBlocks);
         }
+        tileStart = tileEnd;
     }
 
     return !isCancelled(cancelFlag);

@@ -165,10 +165,12 @@ int main(int argc, char* argv[]) {
     }
 
     const auto t0 = std::chrono::steady_clock::now();
-    const fic::CompressedImage compressed = fic::encode(src, params);
+    std::string encodeErr;
+    const fic::CompressedImage compressed = fic::encode(src, params, nullptr, nullptr, &encodeErr);
     const auto t1 = std::chrono::steady_clock::now();
     if (compressed.empty()) {
-        std::cerr << "Encoding failed (invalid image dimensions or parameters).\n";
+        std::cerr << "Encoding failed: "
+                  << (encodeErr.empty() ? "invalid image dimensions or parameters." : encodeErr) << "\n";
         return 1;
     }
 

@@ -281,7 +281,12 @@ bool encodePlaneCpuRange(
         return false;
     }
 
-    const int actualThreads = resolveWorkerCount(workerThreads, totalBlocks);
+    startBlock = std::clamp(startBlock, 0, totalBlocks);
+    if (startBlock >= totalBlocks) {
+        return !isCancelled(cancelFlag);
+    }
+    const int actualThreads = resolveWorkerCount(workerThreads, totalBlocks - startBlock);
+    maxScale = std::max(0.0f, maxScale);
     std::atomic<int> nextBlock{startBlock};
     std::atomic<int> completedBlocks{startBlock};
 
@@ -297,7 +302,7 @@ bool encodePlaneCpuRange(
         int activePos[kBatch] = {};
 
         auto finishBlock = [&](int slot, int bestIdx, float bestScale) {
-            BlockTransform best;
+            BlockTransform best = makeConstantTransform(batchMean[slot]);
             if (bestIdx >= 0) {
                 best.domainX = pool.domainX[bestIdx];
                 best.domainY = pool.domainY[bestIdx];
@@ -437,18 +442,15 @@ bool encodePlaneCpuRange(
         }
     };
 
-    if (actualThreads <= 1) {
-        worker();
-    } else {
-        std::vector<std::thread> threads;
-        threads.reserve(actualThreads);
-        for (int t = 0; t < actualThreads; ++t) {
-            threads.emplace_back(worker);
+    runWorkers(actualThreads, [&](int) {
+        try {
+            worker();
+        } catch (...) {
+            // Stop the other workers early; the result is discarded anyway.
+            nextBlock.store(totalBlocks, std::memory_order_relaxed);
+            throw;
         }
-        for (auto& th : threads) {
-            th.join();
-        }
-    }
+    });
 
     return !isCancelled(cancelFlag);
 }

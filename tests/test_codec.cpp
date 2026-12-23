@@ -1,5 +1,6 @@
 #include "core/Codec.h"
 #include "core/ComputeBackend.h"
+#include "core/DomainPool.h"
 #include "core/DomainSearch.h"
 
 #include <algorithm>
@@ -12,9 +13,29 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
+
+namespace {
+
+// Allocations of at least this many bytes on this thread throw std::bad_alloc.
+thread_local std::size_t t_failAllocationsFrom{std::numeric_limits<std::size_t>::max()};
+
+} // namespace
+
+void* operator new(std::size_t size) {
+    if (size < t_failAllocationsFrom) {
+        if (void* p = std::malloc(size > 0 ? size : 1)) {
+            return p;
+        }
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -1127,6 +1148,210 @@ void testDomainSearchStrategies() {
           "pluggable searcher respects mid-run cancelFlag");
 }
 
+void testReviewRegressions(const TempDir& tempDir) {
+    // 1. Solid-color YCbCr 4:2:0 images at rangeSize = 8 and 16 must decode accurately.
+    for (int rangeSize : {8, 16}) {
+        const int dim = rangeSize * 4;
+        for (int val : {7, 17, 63, 90, 128, 160, 191, 210, 237, 246}) {
+            fic::Image solid = makeSampleImage(dim, dim, 3);
+            std::fill(solid.channels[0].pixels.begin(), solid.channels[0].pixels.end(), static_cast<float>(val));
+            std::fill(solid.channels[1].pixels.begin(), solid.channels[1].pixels.end(), static_cast<float>((val + 73) % 256));
+            std::fill(solid.channels[2].pixels.begin(), solid.channels[2].pixels.end(), static_cast<float>((val + 151) % 256));
+
+            fic::CompressionParams params;
+            params.rangeSize = rangeSize;
+            params.domainStep = rangeSize;
+            params.colorSpace = fic::ColorSpace::YCbCr420;
+            for (fic::ComputeBackend backend : fic::detectHardware().availableBackends) {
+                params.backend = backend;
+                const fic::CompressedImage enc = fic::encode(solid, params);
+                check(enc.hasValidShape(), "solid YCbCr420 encode valid");
+                check(enc.backendUsed == backend, "solid YCbCr420 encode uses requested backend");
+                const double psnr = fic::computePsnr(solid, fic::decode(enc, 6));
+                check(psnr > 40.0, "solid YCbCr420 range 8/16 decodes cleanly (>40 dB)");
+            }
+        }
+    }
+
+    // 2. 1-pixel checkerboard (textured range blocks, all-flat 2x2 downsampled domains).
+    {
+        fic::Image checker = makeSampleImage(32, 32, 1);
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 32; ++x) {
+                checker.channels[0].at(x, y) = ((x + y) & 1) ? 200.0f : 100.0f;
+            }
+        }
+        fic::CompressionParams params;
+        params.rangeSize = 4;
+        params.domainStep = 4;
+        const auto checkMeanFallback = [&]() {
+            const fic::CompressedImage enc = fic::encode(checker, params);
+            check(enc.hasValidShape(), "checkerboard encode valid");
+            check(enc.backendUsed == params.backend, "checkerboard encode uses requested backend");
+            check(enc.hasValidShape() && enc.channels[0][0].scale == 0.0f
+                      && std::fabs(enc.channels[0][0].offset - 150.0f) < 1e-3f,
+                  "all-flat domains fall back to range mean (not black)");
+        };
+        for (fic::ComputeBackend backend : fic::detectHardware().availableBackends) {
+            params.backend = backend;
+            checkMeanFallback();
+        }
+        params.backend = fic::ComputeBackend::Cpu;
+        for (fic::SearchStrategy strategy : fic::availableSearchStrategies()) {
+            params.searchStrategy = strategy;
+            checkMeanFallback();
+        }
+    }
+
+    // 3. Crafted headers with a complete, otherwise valid payload must still be
+    //    rejected when the geometry would need excessive decoder memory.
+    {
+        const auto loadsV1 = [&](std::uint32_t dim, std::uint32_t rangeSize) {
+            const std::string path = tempDir.filePath("crafted.fic");
+            const std::uint32_t blocks = (dim / rangeSize) * (dim / rangeSize);
+            {
+                std::ofstream out(path, std::ios::binary);
+                const std::uint32_t fields[7] = {1u, dim, dim, rangeSize, rangeSize * 2, rangeSize, blocks};
+                out.write("FIC1", 4);
+                out.write(reinterpret_cast<const char*>(fields), sizeof(fields));
+                const std::vector<char> payload(static_cast<std::size_t>(blocks) * 13, 0);
+                out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            }
+            fic::CompressedImage loaded;
+            return fic::loadCompressed(path, loaded);
+        };
+        check(loadsV1(1024, 256), "crafted v1 file within limits loads");
+        check(!loadsV1(1024, 512), "crafted .fic with oversized rangeSize rejected");
+        check(!loadsV1(65536, 256), "crafted .fic with excessive pixel count rejected");
+        check(!loadsV1(1u << 30, 1u << 29), "crafted .fic with huge dimensions rejected");
+    }
+
+    // 3b. Everything that encodes must save and reload; oversized input is refused up front.
+    {
+        const std::string path = tempDir.filePath("limits.fic");
+        const auto roundTrips = [&](int w, int h, int rangeSize) {
+            fic::CompressionParams params;
+            params.rangeSize = rangeSize;
+            params.domainStep = 64;
+            params.backend = fic::ComputeBackend::Cpu;
+            const fic::CompressedImage enc = fic::encode(makeSampleImage(w, h, 1), params);
+            fic::CompressedImage loaded;
+            return !enc.empty() && fic::saveCompressed(enc, path) && fic::loadCompressed(path, loaded);
+        };
+        check(roundTrips(256, 256, 65), "rangeSize 65 round-trips");
+        check(roundTrips(512, 512, 256), "maximum rangeSize round-trips");
+        check(roundTrips(32776, 16, 8), "width above 32768 round-trips");
+
+        std::string err;
+        fic::CompressionParams params;
+        params.rangeSize = fic::kMaxRangeSize + 1;
+        check(fic::encode(makeSampleImage(1024, 1024, 1), params, nullptr, nullptr, &err).empty() && !err.empty(),
+              "encode refuses rangeSize above limit with a reason");
+        params.rangeSize = 8;
+        params.domainStep = 64;
+        check(fic::encode(makeSampleImage(fic::kMaxImageDimension + 8, 16, 1), params, nullptr, nullptr, &err).empty()
+                  && !err.empty(),
+              "encode refuses width above limit with a reason");
+        params.rangeSize = 256;
+        params.domainStep = 1; // ~2 TiB pool: over budget on any machine
+        params.backend = fic::ComputeBackend::Cpu;
+        check(fic::encode(makeSampleImage(1536, 1536, 1), params, nullptr, nullptr, &err).empty()
+                  && err.find("memory") != std::string::npos,
+              "oversized domain pool reports the memory limit");
+
+        // The pool honors its byte budget exactly: 16x16, r=4, step=4 has
+        // 3 * 3 * 8 entries of 5 + 4 * (2 + 16) bytes.
+        const fic::Image tiny = makeSampleImage(16, 16, 1);
+        constexpr std::size_t poolBytes = 72 * 77;
+        check(fic::detail::buildDomainPool(tiny.channels[0], 4, 4, poolBytes).entryCount == 72,
+              "domain pool fits an exact byte budget");
+        err.clear();
+        check(fic::detail::buildDomainPool(tiny.channels[0], 4, 4, poolBytes - 1, &err).entryCount == 0
+                  && !err.empty(),
+              "domain pool refuses to exceed its byte budget");
+        check(fic::detail::domainMemoryBudgetBytes() >= (std::size_t{1} << 28), "memory budget is plausible");
+    }
+
+    // 3c. Allocation failure while encoding is reported instead of escaping.
+    {
+        const fic::Image src = makeSampleImage(128, 128, 1);
+        fic::CompressionParams params;
+        params.rangeSize = 4;
+        params.domainStep = 1; // ~7 MiB of pool pixels
+        params.backend = fic::ComputeBackend::Cpu;
+        std::string err;
+        bool threw = false;
+        bool empty = false;
+        t_failAllocationsFrom = std::size_t{1} << 20;
+        try {
+            empty = fic::encode(src, params, nullptr, nullptr, &err).empty();
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        t_failAllocationsFrom = std::numeric_limits<std::size_t>::max();
+        check(!threw, "encode does not leak std::bad_alloc");
+        check(empty && err.find("encode the image") != std::string::npos, "encode reports allocation failure");
+
+        // The same failure raised on a worker thread must reach the caller too.
+        params.threads = 4;
+        const auto failingProgress = [](int, int) { throw std::bad_alloc(); };
+        check(fic::encode(src, params, failingProgress, nullptr, &err).empty()
+                  && err.find("encode the image") != std::string::npos,
+              "worker thread allocation failure is reported");
+
+        // Without memory to start threads, the calling thread does all the work.
+        int ran = 0;
+        t_failAllocationsFrom = 1;
+        fic::detail::runWorkers(4, [&ran](int index) { ran += 1 << index; });
+        t_failAllocationsFrom = std::numeric_limits<std::size_t>::max();
+        check(ran == 15, "runWorkers falls back to the calling thread");
+
+        // Decoder construction must fail cleanly at its first allocation.
+        params.domainStep = 16;
+        const fic::CompressedImage enc = fic::encode(src, params);
+        check(fic::Decoder(enc).isValid(), "decoder valid with enough memory");
+        bool decoderValid = true;
+        threw = false;
+        t_failAllocationsFrom = 1;
+        try {
+            decoderValid = fic::Decoder(enc).isValid();
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        t_failAllocationsFrom = std::numeric_limits<std::size_t>::max();
+        check(!threw && !decoderValid, "decoder reports allocation failure");
+    }
+
+    // 3d. A Metal domain scan split over several command buffers must match the CPU.
+    if (fic::isBackendAvailable(fic::ComputeBackend::AppleMetal)) {
+        const fic::Image src = makeSampleImage(256, 256, 1);
+        fic::CompressionParams params;
+        params.rangeSize = 4;
+        params.domainStep = 3; // 6889 domains; the first segment covers 4096
+        params.backend = fic::ComputeBackend::Cpu;
+        const double cpuPsnr = fic::computePsnr(src, fic::decode(fic::encode(src, params), 8));
+        params.backend = fic::ComputeBackend::AppleMetal;
+        const fic::CompressedImage enc = fic::encode(src, params);
+        check(enc.backendUsed == fic::ComputeBackend::AppleMetal, "segmented Metal encode stays on GPU");
+        check(std::fabs(fic::computePsnr(src, fic::decode(enc, 8)) - cpuPsnr) < 0.1,
+              "segmented Metal search matches CPU PSNR");
+    }
+
+    // 4. Non-ASCII UTF-8 filename round-trip.
+    {
+        const std::string utf8Path = tempDir.filePath("中文測試.fic");
+        const fic::Image src = makeSampleImage(32, 32, 1);
+        fic::CompressionParams params;
+        params.rangeSize = 4;
+        params.domainStep = 4;
+        const fic::CompressedImage enc = fic::encode(src, params);
+        std::string err;
+        check(fic::saveCompressed(enc, utf8Path, &err), "saveCompressed with UTF-8 filename succeeded");
+        fic::CompressedImage loaded;
+        check(fic::loadCompressed(utf8Path, loaded, &err), "loadCompressed with UTF-8 filename succeeded");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1140,6 +1365,7 @@ int main() {
     testComputeBackend();
     testCpuBatchAndSimdEdgeCases();
     testDomainSearchStrategies();
+    testReviewRegressions(tempDir);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed.\n";

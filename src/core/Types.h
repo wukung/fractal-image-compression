@@ -98,6 +98,21 @@ struct CompressionParams {
     SearchStrategy searchStrategy = SearchStrategy::Exhaustive; // Domain pool classification/search strategy
 };
 
+// Codec-wide geometry limits, enforced identically by encode, save, load, and
+// decode so every image that can be encoded and saved can also be reopened, and
+// a tiny crafted .fic header cannot request unbounded decoder memory.
+inline constexpr int kMaxRangeSize = 256;
+inline constexpr int kMaxImageDimension = 65536;
+inline constexpr std::int64_t kMaxImagePixels = std::int64_t{1} << 27; // ~134 MP
+
+[[nodiscard]] constexpr bool isWithinCodecLimits(
+    std::int64_t width, std::int64_t height, std::int64_t rangeSize) noexcept {
+    return rangeSize <= kMaxRangeSize
+        && width <= kMaxImageDimension
+        && height <= kMaxImageDimension
+        && width * height <= kMaxImagePixels;
+}
+
 struct BlockTransform {
     std::uint16_t domainX = 0;
     std::uint16_t domainY = 0;
@@ -166,16 +181,13 @@ struct CompressedImage {
         if (!hasValidColorSpace()) {
             return false;
         }
-        if (rangeSize < 2 || rangeSize > std::numeric_limits<int>::max() / 2 || domainStep <= 0) {
+        if (rangeSize < 2 || domainStep <= 0 || !isWithinCodecLimits(width, height, rangeSize)) {
             return false;
         }
         if (domainSize != rangeSize * 2) {
             return false;
         }
         if (colorSpace == ColorSpace::YCbCr420) {
-            if (rangeSize > std::numeric_limits<int>::max() / 4) {
-                return false;
-            }
             const int minLuma = domainSize * 2;
             const int alignLuma = rangeSize * 2;
             if (width < minLuma || height < minLuma

@@ -8,6 +8,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <mutex>
+#include <new>
+#include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 namespace fic::detail {
@@ -85,11 +91,59 @@ inline void evaluateDomainCandidate(
     }
 }
 
-// Builds the expanded (8x D4 symmetries) contiguous 1D domain pool.
-DomainPool buildDomainPool(const GrayImage& img, int r, int step);
+// Host memory budget for domain search data: half of physical memory, or 2 GiB
+// if the amount of physical memory cannot be determined.
+std::size_t domainMemoryBudgetBytes() noexcept;
+
+// Builds the expanded (8x D4 symmetries) contiguous 1D domain pool, using at
+// most maxBytes. Returns a pool with entryCount == 0 and sets errorOut (if
+// provided) on failure.
+DomainPool buildDomainPool(
+    const GrayImage& img, int r, int step, std::size_t maxBytes, std::string* errorOut = nullptr);
 
 // Resolves the actual worker thread count for encoding `totalBlocks`.
 int resolveWorkerCount(int requestedThreads, int totalBlocks) noexcept;
+
+// Runs task(0) ... task(count - 1) on worker threads and waits for all of them.
+// The first exception thrown by any task is rethrown on the calling thread. If
+// the system cannot start enough threads, the calling thread runs the rest.
+template <typename Task>
+void runWorkers(int count, const Task& task) {
+    std::exception_ptr firstError;
+    std::mutex errorMutex;
+    const auto guarded = [&](int index) noexcept {
+        try {
+            task(index);
+        } catch (...) {
+            const std::lock_guard<std::mutex> lock(errorMutex);
+            if (!firstError) {
+                firstError = std::current_exception();
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    int started = 0;
+    if (count > 1) {
+        try {
+            threads.reserve(static_cast<std::size_t>(count));
+            for (; started < count; ++started) {
+                threads.emplace_back(guarded, started);
+            }
+        } catch (const std::bad_alloc&) {
+        } catch (const std::system_error&) {
+        }
+    }
+    for (int index = started; index < count; ++index) {
+        guarded(index);
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    if (firstError) {
+        std::rethrow_exception(firstError);
+    }
+}
 
 // Checks the optional cancellation flag with relaxed memory ordering.
 [[nodiscard]] inline bool isCancelled(const std::atomic<bool>* cancelFlag) noexcept {
