@@ -107,9 +107,7 @@ bool encodePlaneBlas(
             const int ry = gy * r;
 
             float* dstRow = rTile.data() + static_cast<std::size_t>(activeCount) * blockLen;
-            float mean = 0.0f;
-            float normSq = 0.0f;
-            extractCenteredRangeBlock(input, rx, ry, r, dstRow, mean, normSq);
+            const auto [mean, normSq] = extractCenteredRangeBlock(input, rx, ry, r, dstRow);
 
             if (normSq <= kVarianceEpsilon) {
                 transforms[static_cast<std::size_t>(bIdx)] = makeConstantTransform(mean);

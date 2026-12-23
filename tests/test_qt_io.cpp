@@ -4,12 +4,14 @@
 #include <QColor>
 #include <QFile>
 #include <QImage>
+#include <QImageWriter>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
 
 #include <cstddef>
 #include <cstring>
 #include <fstream>
+#include <cmath>
 #include <limits>
 
 namespace {
@@ -74,6 +76,13 @@ void TestQtIo::toByteEdgeCases() {
     QCOMPARE(fic::qt::toByte(-5.0f), static_cast<uchar>(0));
     QCOMPARE(fic::qt::toByte(300.0f), static_cast<uchar>(255));
     QCOMPARE(fic::qt::toByte(127.6f), static_cast<uchar>(128));
+    // Must agree with std::lround everywhere, including just below and at halves.
+    for (int i = 0; i < 255; ++i) {
+        const float half = static_cast<float>(i) + 0.5f;
+        for (const float v : {static_cast<float>(i), std::nextafter(half, 0.0f), half, std::nextafter(half, 256.0f)}) {
+            QCOMPARE(fic::qt::toByte(v), static_cast<uchar>(std::lround(v)));
+        }
+    }
 }
 
 void TestQtIo::imageFormatRoundTrip_data() {
@@ -89,6 +98,10 @@ void TestQtIo::imageFormatRoundTrip_data() {
 void TestQtIo::imageFormatRoundTrip() {
     QFETCH(QString, ext);
     QFETCH(bool, lossless);
+    // Some formats come from optional Qt plugins (e.g. TIFF from qtimageformats).
+    if (!QImageWriter::supportedImageFormats().contains(ext.toLatin1())) {
+        QSKIP("Qt image format plugin is not installed");
+    }
 
     QTemporaryDir tempDir;
     QVERIFY(tempDir.isValid());

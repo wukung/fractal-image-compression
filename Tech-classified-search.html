@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>先看明暗，再算誤差：分類搜尋如何運作</title>
+<style>
+:root { color-scheme: light dark; --bg:#fff; --fg:#1d2328; --muted:#5b6670; --line:#d5dbe0; --soft:#f3f5f7; --link:#0b61a4; }
+@media (prefers-color-scheme: dark) { :root { --bg:#15191d; --fg:#e3e7ea; --muted:#9ba6af; --line:#353d44; --soft:#1f252a; --link:#78b7ee; } }
+* { box-sizing:border-box; }
+body { margin:0 auto; padding:2.5rem 1.25rem 5rem; max-width:44rem; background:var(--bg); color:var(--fg); font:1.06rem/1.9 system-ui,"Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif; }
+h1 { font-size:1.9rem; line-height:1.35; margin:1.5rem 0 .5rem; text-wrap:balance; }
+h2 { font-size:1.3rem; line-height:1.4; margin:2.75rem 0 .6rem; }
+p { margin:0 0 1.1rem; }
+a { color:var(--link); }
+code { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:.88em; background:var(--soft); padding:.1em .3em; border-radius:3px; overflow-wrap:anywhere; }
+.muted { color:var(--muted); font-size:.94rem; }
+.formula { margin:1.25rem 0; padding:.8rem 1rem; background:var(--soft); overflow-x:auto; font-family:Cambria,"Times New Roman",serif; font-size:1.15rem; line-height:1.8; }
+figure { margin:1.75rem 0; }
+figcaption { margin-top:.75rem; color:var(--muted); font-size:.92rem; line-height:1.65; }
+.row { display:flex; flex-wrap:wrap; align-items:center; gap:1rem 1.5rem; }
+.item { text-align:center; font-size:.92rem; line-height:1.5; }
+.item > div:last-child { margin-top:.45rem; }
+.quad { display:grid; grid-template-columns:3.6rem 3.6rem; grid-auto-rows:3.6rem; width:max-content; margin:0 auto; border:1px solid #808a93; }
+.quad span { display:grid; place-items:center; font-weight:600; font-variant-numeric:tabular-nums; }
+.q1 { background:#2b3238; color:#fff; } .q2 { background:#59636c; color:#fff; } .q3 { background:#aab4bc; color:#111; } .q4 { background:#eef1f3; color:#111; }
+.arrow { color:var(--muted); font-size:1.4rem; }
+.scroll { overflow-x:auto; margin:1.25rem 0; }
+table { border-collapse:collapse; width:100%; font-size:.95rem; line-height:1.55; }
+th, td { text-align:left; padding:.5rem .75rem .5rem 0; border-bottom:1px solid var(--line); }
+th { color:var(--muted); }
+.n { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+</style>
+</head>
+<body>
+<p class="muted"><a href="Tech.html#t4">← 回到技術紀錄 T4</a></p>
+<main>
+<h1>先看明暗，再算誤差：分類搜尋如何運作</h1>
+<p class="muted">Fractal Image Compression 的 fast 模式　·　2026-12-22</p>
+
+<p>Fractal 壓縮的想法是，一張圖的某個小區塊，往往和圖中另一個較大的區塊長得很像。只要記住「去哪裡找、怎麼轉、對比和亮度怎麼調」，就不必存下像素本身。</p>
+<p>代價在編碼。為了替每個小區塊（range block）找到最像的大區塊（domain block），最直接的方法是全部比一遍。以 1024×1024 的灰階圖為例，range 為 4×4、每 4 個像素取一個 domain 時，共有 65,536 個 range 和約 65,000 個 domain，每個 domain 又有 8 種旋轉與翻轉。乘起來大約是 340 億次比較。</p>
+<p>把每次比較做得更快，是 <a href="Tech.html#t1">T1</a> 的工作。分類搜尋問的是另一個問題：這 340 億次裡，有多少次根本不必做？</p>
+
+<h2>怎樣才算「像」</h2>
+<p>比較之前，range 和 domain 都會先縮成同樣大小，再減去自己的平均亮度，留下的只有明暗的起伏。以下把它們記為 R 和 D。編碼器可以用一個倍率 s 調整 D 的對比，使它盡量貼近 R。在 s 沒有碰到上限時，最好的倍率和剩下的誤差是：</p>
+<div class="formula">s = (R · D) / |D|²<br>誤差 = |R|² − (R · D)² / |D|²</div>
+<p>|R|² 對同一個 range 是固定的，所以決定勝負的是內積 R · D：絕對值相對於 |D| 越大，誤差越小。內積要大，R 亮的地方 D 最好也亮，R 暗的地方 D 也暗。反過來，如果兩者明暗正好相反，內積會是很大的負數，配上負的 s 一樣貼合。</p>
+<p>也就是說，好的配對通常具有相同或完全相反的明暗布局。而明暗布局可以事先粗略判斷，不需要算內積。</p>
+
+<h2>四個象限，二十四種排序</h2>
+<p>最粗略的明暗布局，就是把區塊切成四個象限，各自加總亮度，再由暗到亮排名。四個名次分給四個位置，共有 4! = 24 種結果。</p>
+<p>24 種排序乍看不少，但其中有許多只是同一種布局轉了個方向。編碼本來就允許旋轉和翻轉，共 8 種，所以可以先把每個區塊轉到統一的「標準方向」：最暗的象限放在左上角；如果第二暗的象限與它相鄰，就放在右上角。</p>
+<figure>
+<div class="row">
+<div class="item"><div class="quad"><span class="q1">54</span><span class="q3">130</span><span class="q2">92</span><span class="q4">192</span></div><div>原本的區塊</div></div>
+<div class="arrow" aria-hidden="true">→</div>
+<div class="item"><div class="quad"><span class="q1">54</span><span class="q2">92</span><span class="q3">130</span><span class="q4">192</span></div><div>標準方向</div></div>
+</div>
+<figcaption>一個例子，數字是象限的平均亮度。最暗的 54 已在左上角，沿對角線翻轉一次，就能把第二暗的 92 移到右上角。</figcaption>
+</figure>
+<p>轉正之後，24 種排序只剩 24 ÷ 8 = 3 種。差別只在最暗象限的對角是誰：</p>
+<figure>
+<div class="row">
+<div class="item"><div class="quad"><span class="q1">1</span><span class="q2">2</span><span class="q3">3</span><span class="q4">4</span></div><div>A：對角是最亮的</div></div>
+<div class="item"><div class="quad"><span class="q1">1</span><span class="q2">2</span><span class="q4">4</span><span class="q3">3</span></div><div>B：對角是第三暗的</div></div>
+<div class="item"><div class="quad"><span class="q1">1</span><span class="q3">3</span><span class="q4">4</span><span class="q2">2</span></div><div>C：對角是第二暗的</div></div>
+</div>
+<figcaption>三個類別的標準方向，1 最暗，4 最亮。A 像一道斜向的漸層，B 較接近一邊暗、一邊亮，C 則是對角兩兩成對。</figcaption>
+</figure>
+
+<h2>真正省下來的是方向</h2>
+<p>分成 3 類，聽起來最多只能省下三分之二。但類別只是一半的收穫，另一半來自方向。</p>
+<p>全搜時，每個 domain 都要試 8 個方向，因為事先不知道哪個才對。現在 range 和 domain 都已轉到標準方向，能讓兩者排序一致的轉法就只有一種，8 個方向因此變成 1 個。</p>
+<p>負的倍率也要顧到。把 range 的明暗反過來，排序會整個顛倒，最暗變成最亮。顛倒後的區塊仍屬於同一類，只是標準方向不同，所以每個 range 只要多比一個方向。合計每個 range 比 2 個方向，而不是 8 個，而且只看自己那一類的 domain。</p>
+<p>最後還要把方向換算回來。搜尋時比的是兩個都轉過的區塊，寫進檔案的則必須是「原本的 domain 要怎麼轉，才會貼上原本的 range」。程式把 domain 轉正時的方向，和 range 轉正方向的反向合成一個，仍然是 8 種之一。所以 <code>.fic</code> 格式不必修改，解碼器也不知道編碼時用了哪一種搜尋。</p>
+
+<h2>差一點點的排名</h2>
+<p>這個方法有個明顯的弱點。如果兩個象限的亮度是 100 和 101，誰排前面幾乎是偶然，只要多一點雜訊，區塊就會落到另一類，也就錯過原本最好的配對。</p>
+<p>實測確實如此。只比一種排序時，goldhill 只有約 60% 的 range 能找到和全搜一樣好的結果，解碼後的 PSNR 下降 0.30 dB。</p>
+<p>補救的辦法是承認自己不確定：找出亮度最接近的兩個相鄰名次，對調後再比一次。這樣每個 range 要比 4 個方向，時間約變成兩倍，但找到同樣好結果的比例升到 83%，PSNR 的損失也縮小到 0.07 dB。</p>
+<div class="scroll"><table>
+<thead><tr><th>比幾種排序</th><th class="n">與全搜同樣好的 range</th><th class="n">encode</th><th class="n">PSNR 變化</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="n">60%</td><td class="n">22 ms</td><td class="n">−0.30 dB</td></tr>
+<tr><td>2（採用）</td><td class="n">83%</td><td class="n">50 ms</td><td class="n">−0.07 dB</td></tr>
+<tr><td>3</td><td class="n">91%</td><td class="n">67 ms</td><td class="n">−0.03 dB</td></tr>
+<tr><td>4</td><td class="n">92%</td><td class="n">83 ms</td><td class="n">−0.03 dB</td></tr>
+<tr><td>全搜</td><td class="n">100%</td><td class="n">187 ms</td><td class="n">—</td></tr>
+</tbody></table></div>
+<p class="muted">goldhill 512×512，range 與 step 皆為 4，i5-12400、12 threads，各跑一次。比例由每 7 個 range 取 1 個的樣本統計。</p>
+<p>那剩下的 17% 呢？它們沒有找到最好的，但通常找到了差不多好的。一萬多個 domain 裡，第二名和第一名往往相去不遠，所以錯過最佳解的代價很小：在同一批樣本中，總平方誤差只比全搜多 3.3%。再多比幾種排序還能追回一些，但每一種都要付出時間，我們停在 2。</p>
+
+<h2>為什麼是五倍</h2>
+<p>全搜每個 range 要比 8 個方向 × 全部的 domain。分類後是 4 個方向，各比一個類別。如果三類一樣大，工作量應該降為六分之一。</p>
+<p>實際上三類並不平均。在 goldhill 裡，A 占 51%，B 占 36%，C 只有 13%，因為自然影像裡平滑的漸層遠比對角成對的圖案常見。多數 range 也落在較大的類別，所以平均要比的 domain 比三分之一多，粗估約省下五倍。實測的 4.3 到 5.1 倍與此相符。</p>
+
+<h2>它在什麼時候不適用</h2>
+<p>圖很小或某一類特別稀少時，候選可能只剩寥寥幾個，品質就沒有保障。這種情況下全搜本來就很快，所以候選少於 1,024 個的 range 會直接改回全搜。</p>
+<p>更根本的限制是，分類只減少比較的比例，沒有改變成長的方式。影像的長寬各加倍，range 和 domain 都變成 4 倍，工作量仍然是 16 倍。4096×4096 的灰階圖以 range 8、step 8 編碼，fast 模式約需 28.5 秒。要再往上走，得讓候選數不隨影像變大，或用 quadtree 減少 range 的數量。</p>
+<p>另外，fast 模式目前只在 CPU 上執行。有強力 GPU 的機器，全搜也許更快，這一點還沒有比較過。</p>
+
+<h2>一個老想法</h2>
+<p>以明暗排序替區塊分類並不新。Yuval Fisher 等人在 1990 年代初就用過類似的作法：先依象限的平均亮度分成 3 大類，再依象限的變異數各分成 24 小類，共 72 類。這裡只採用第一層，因為 T1 的 kernel 已經讓每次比較非常便宜，而分得越細，越容易因為些微差異錯過好的配對。</p>
+<p>這也是分類搜尋適合放在 T1 之後的原因。先讓比較變快，就有餘裕多比一種排序，把品質買回來。結果是用大約五分之一的時間，換到幾乎相同的影像。</p>
+
+<p class="muted">實作在 <code>src/core/CpuDomainSearch.cpp</code>：<code>rankQuadrants</code> 排名，<code>buildClassTables</code> 建立類別與方向的對照表，<code>searchClassifiedPool</code> 執行搜尋。完整數據與驗證方式見 <a href="Tech.html#t4">技術紀錄 T4</a>。</p>
+</main>
+</body>
+</html>

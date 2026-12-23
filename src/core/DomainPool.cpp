@@ -55,54 +55,9 @@ std::size_t domainMemoryBudgetBytes() noexcept {
     return budget;
 }
 
-void downsampleDomain(const GrayImage& img, int dx, int dy, int r, float* dst) noexcept {
-    for (int y = 0; y < r; ++y) {
-        const int sy = dy + y * 2;
-        for (int x = 0; x < r; ++x) {
-            const int sx = dx + x * 2;
-            const float avg = 0.25f * (
-                img.at(sx, sy) +
-                img.at(sx + 1, sy) +
-                img.at(sx, sy + 1) +
-                img.at(sx + 1, sy + 1));
-            dst[y * r + x] = avg;
-        }
-    }
-}
-
-void extractCenteredRangeBlock(
-    const GrayImage& img,
-    int rx,
-    int ry,
-    int r,
-    float* dst,
-    float& outMean,
-    float& outNormSq) noexcept {
-
-    const int blockLen = r * r;
-    double sum = 0.0;
-    for (int y = 0; y < r; ++y) {
-        for (int x = 0; x < r; ++x) {
-            const float v = img.at(rx + x, ry + y);
-            dst[y * r + x] = v;
-            sum += static_cast<double>(v);
-        }
-    }
-
-    const double meanD = sum / static_cast<double>(blockLen);
-    const float mean = static_cast<float>(meanD);
-    double normSq = 0.0;
-    for (int i = 0; i < blockLen; ++i) {
-        const double v = static_cast<double>(dst[i]) - meanD;
-        dst[i] = static_cast<float>(v);
-        normSq += v * v;
-    }
-
-    outMean = mean;
-    outNormSq = static_cast<float>(normSq);
-}
-
-DomainPool buildDomainPool(const GrayImage& img, int r, int step, std::size_t maxBytes, std::string* errorOut) {
+DomainPool buildDomainPool(
+    const GrayImage& img, int r, int step, std::size_t maxBytes, std::string* errorOut,
+    const std::atomic<bool>* cancelFlag) {
     const int d = r * 2;
     const int maxX = img.width - d;
     const int maxY = img.height - d;
@@ -151,35 +106,23 @@ DomainPool buildDomainPool(const GrayImage& img, int r, int step, std::size_t ma
     pool.normSq.resize(totalEntries);
     pool.centeredPixels.resize(totalEntries * blockLenSz);
 
-    std::vector<float> raw(pool.blockLen);
     std::vector<float> centered(pool.blockLen);
 
     int idx = 0;
     for (int dy = 0; dy <= maxY; dy += step) {
+        if (isCancelled(cancelFlag)) {
+            return {};
+        }
         for (int dx = 0; dx <= maxX; dx += step) {
-            downsampleDomain(img, dx, dy, r, raw.data());
-
-            double sum = 0.0;
-            for (int i = 0; i < pool.blockLen; ++i) {
-                sum += static_cast<double>(raw[i]);
-            }
-            const double meanD = sum / static_cast<double>(pool.blockLen);
-            const float mean = static_cast<float>(meanD);
-
-            double nSqD = 0.0;
-            for (int i = 0; i < pool.blockLen; ++i) {
-                const double v = static_cast<double>(raw[i]) - meanD;
-                centered[i] = static_cast<float>(v);
-                nSqD += v * v;
-            }
-            const float nSq = static_cast<float>(nSqD);
+            downsampleDomain(img, dx, dy, r, centered.data());
+            const BlockStats stats = centerBlock(centered.data(), pool.blockLen);
 
             for (int sym = 0; sym < 8; ++sym) {
                 pool.domainX[idx] = static_cast<std::uint16_t>(dx);
                 pool.domainY[idx] = static_cast<std::uint16_t>(dy);
                 pool.symmetry[idx] = static_cast<std::uint8_t>(sym);
-                pool.means[idx] = mean;
-                pool.normSq[idx] = nSq;
+                pool.means[idx] = stats.mean;
+                pool.normSq[idx] = stats.normSq;
 
                 float* dst = pool.centeredPixels.data() + static_cast<std::size_t>(idx) * pool.blockLen;
                 for (int y = 0; y < r; ++y) {

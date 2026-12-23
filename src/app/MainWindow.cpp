@@ -1,8 +1,10 @@
 #include "app/MainWindow.h"
 #include "core/Codec.h"
 #include "core/ComputeBackend.h"
+#include "core/DomainSearch.h"
 #include "qt/ImageIO.h"
 
+#include <QAbstractItemView>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -88,10 +90,23 @@ void MainWindow::buildUi() {
         }
     }
     m_backendCombo->setToolTip(QString("Detected: %1").arg(QString::fromStdString(hw.summary)));
+    // Keep the toolbar narrow; the popup still shows full backend names.
+    m_backendCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_backendCombo->setMinimumContentsLength(12);
+    m_backendCombo->view()->setMinimumWidth(m_backendCombo->view()->sizeHintForColumn(0) + 24);
 
     m_rangeSizeCombo = new QComboBox(controlsBox);
     m_rangeSizeCombo->addItem("4 x 4", 4);
     m_rangeSizeCombo->addItem("8 x 8", 8);
+
+    m_searchCombo = new QComboBox(controlsBox);
+    for (fic::SearchStrategy strategy : fic::availableSearchStrategies()) {
+        m_searchCombo->addItem(
+            QString::fromUtf8(fic::searchStrategyName(strategy)), static_cast<int>(strategy));
+    }
+    m_searchCombo->setToolTip(
+        "Every strategy except Exhaustive runs on the CPU. Norm-Pruned gives the same quality as "
+        "Exhaustive; Fisher and Fast trade a little PSNR for speed.");
 
     m_domainStepSpin = new QSpinBox(controlsBox);
     m_domainStepSpin->setRange(1, 16);
@@ -131,6 +146,8 @@ void MainWindow::buildUi() {
     controlsLayout->addWidget(m_colorModeCombo);
     controlsLayout->addWidget(new QLabel("Backend:", controlsBox));
     controlsLayout->addWidget(m_backendCombo);
+    controlsLayout->addWidget(new QLabel("Search:", controlsBox));
+    controlsLayout->addWidget(m_searchCombo);
     controlsLayout->addWidget(new QLabel("Range:", controlsBox));
     controlsLayout->addWidget(m_rangeSizeCombo);
     controlsLayout->addWidget(new QLabel("Domain Step:", controlsBox));
@@ -193,6 +210,7 @@ void MainWindow::buildUi() {
     connect(m_saveFicBtn, &QPushButton::clicked, this, &MainWindow::onSaveFic);
     connect(m_openFicBtn, &QPushButton::clicked, this, &MainWindow::onOpenFic);
     connect(m_saveImgBtn, &QPushButton::clicked, this, &MainWindow::onSaveReconstructed);
+    connect(m_searchCombo, &QComboBox::currentIndexChanged, this, &MainWindow::updateBackendEnabled);
     connect(m_iterationsSpin, &QSpinBox::valueChanged, this, &MainWindow::onRedecodeChanged);
     connect(m_iterDelaySpin, &QDoubleSpinBox::valueChanged, this, &MainWindow::onIterDelayChanged);
     connect(m_colorModeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onColorModeChanged);
@@ -367,6 +385,7 @@ void MainWindow::onEncodeClicked() {
     }
 
     stopDecodeAnimation();
+    m_decodedFrame = {};
     joinWorker();
 
     fic::CompressionParams params;
@@ -374,6 +393,7 @@ void MainWindow::onEncodeClicked() {
     params.domainStep = m_domainStepSpin->value();
     params.colorSpace = currentColorSpace();
     params.backend = currentBackend();
+    params.searchStrategy = currentSearchStrategy();
     m_lastBackend = fic::ComputeBackend::Cpu;
     const int decodeIters = m_iterationsSpin->value();
 
@@ -499,6 +519,7 @@ void MainWindow::startDecodeAnimation(int totalIters, qint64 encodeMs) {
     m_decodeTargetIters = std::max(1, totalIters);
     m_accumDecodeDuration = {};
     m_decoder.reset(); // Release the previous planes before allocating new ones.
+    m_decodedFrame = {};
     m_decoder = std::make_unique<fic::Decoder>(m_compressed);
     if (!m_decoder->isValid()) {
         failDecode();
@@ -531,24 +552,25 @@ void MainWindow::finishDecodeAnimationImmediately() {
             break;
         }
     }
-    const fic::Image decoded = m_decoder->currentImage();
-    if (decoded.empty()) {
+    m_decoder->currentImage(m_decodedFrame);
+    if (m_decodedFrame.empty()) {
         failDecode();
         return;
     }
     const auto t1 = std::chrono::steady_clock::now();
     m_accumDecodeDuration += (t1 - t0);
 
-    m_reconstructedImage = fic::qt::toQImage(decoded);
+    m_reconstructedImage = fic::qt::toQImage(m_decodedFrame);
     if (m_reconstructedImage.isNull()) {
         failDecode();
         return;
     }
     m_saveImgBtn->setEnabled(true);
     const double psnr = (m_sourceKind == SourceKind::Image && !m_sourceImage.empty())
-        ? fic::computePsnr(m_sourceImage, decoded)
+        ? fic::computePsnr(m_sourceImage, m_decodedFrame)
         : -1.0;
     const qint64 decodeMs = std::chrono::duration_cast<std::chrono::milliseconds>(m_accumDecodeDuration).count();
+    m_decodedFrame = {};
     updateDecodeMetrics(psnr, decodeMs, true);
     updateReconstructedPreview();
 }
@@ -567,6 +589,7 @@ void MainWindow::stopDecodeAnimation() {
 void MainWindow::failDecode() {
     stopDecodeAnimation();
     m_decoder.reset();
+    m_decodedFrame = {};
     m_reconstructedImage = QImage();
     m_saveImgBtn->setEnabled(false);
     m_metricsLabel->clear();
@@ -586,26 +609,27 @@ void MainWindow::onDecodeStepTick() {
         stopDecodeAnimation();
         return;
     }
-    const fic::Image decoded = m_decoder->currentImage();
-    if (decoded.empty()) {
+    m_decoder->currentImage(m_decodedFrame);
+    if (m_decodedFrame.empty()) {
         failDecode();
         return;
     }
     const auto t1 = std::chrono::steady_clock::now();
     m_accumDecodeDuration += (t1 - t0);
 
-    m_reconstructedImage = fic::qt::toQImage(decoded);
+    m_reconstructedImage = fic::qt::toQImage(m_decodedFrame);
     if (m_reconstructedImage.isNull()) {
         failDecode();
         return;
     }
     m_saveImgBtn->setEnabled(true);
     const double psnr = (m_sourceKind == SourceKind::Image && !m_sourceImage.empty())
-        ? fic::computePsnr(m_sourceImage, decoded)
+        ? fic::computePsnr(m_sourceImage, m_decodedFrame)
         : -1.0;
 
     const bool finalStep = (m_decoder->iteration() >= m_decodeTargetIters);
     if (finalStep) {
+        m_decodedFrame = {};
         stopDecodeAnimation();
     }
     const qint64 decodeMs = std::chrono::duration_cast<std::chrono::milliseconds>(m_accumDecodeDuration).count();
@@ -750,6 +774,15 @@ fic::ColorSpace MainWindow::currentColorSpace() const {
     return static_cast<fic::ColorSpace>(m_colorModeCombo->currentData().toInt());
 }
 
+fic::SearchStrategy MainWindow::currentSearchStrategy() const {
+    return static_cast<fic::SearchStrategy>(m_searchCombo->currentData().toInt());
+}
+
+void MainWindow::updateBackendEnabled() {
+    // Strategies without an accelerated implementation ignore the backend selection.
+    m_backendCombo->setEnabled(!m_busy && fic::searchStrategySupportsAcceleratedBackend(currentSearchStrategy()));
+}
+
 fic::ComputeBackend MainWindow::currentBackend() const {
     if (!m_backendCombo) {
         return fic::ComputeBackend::Auto;
@@ -768,8 +801,9 @@ void MainWindow::updatePreviewLabels() {
 
 void MainWindow::updateOriginalPreview() {
     if (!m_originalImage.isNull()) {
-        const QPixmap px = QPixmap::fromImage(m_originalImage)
-                               .scaled(m_originalLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation);
+        // Scale first so only the small preview is converted to a pixmap.
+        const QPixmap px = QPixmap::fromImage(
+            m_originalImage.scaled(m_originalLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
         m_originalLabel->setPixmap(px);
     } else {
         m_originalLabel->clear();
@@ -779,8 +813,9 @@ void MainWindow::updateOriginalPreview() {
 
 void MainWindow::updateReconstructedPreview() {
     if (!m_reconstructedImage.isNull()) {
-        const QPixmap px = QPixmap::fromImage(m_reconstructedImage)
-                               .scaled(m_reconstructedLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation);
+        // Scale first so only the small preview is converted to a pixmap.
+        const QPixmap px = QPixmap::fromImage(
+            m_reconstructedImage.scaled(m_reconstructedLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
         m_reconstructedLabel->setPixmap(px);
     } else {
         m_reconstructedLabel->clear();
@@ -794,7 +829,8 @@ void MainWindow::setBusy(bool busy) {
     m_openBtn->setEnabled(!busy);
     m_openFicBtn->setEnabled(!busy);
     m_colorModeCombo->setEnabled(!busy && hasImageSource);
-    m_backendCombo->setEnabled(!busy);
+    m_searchCombo->setEnabled(!busy);
+    updateBackendEnabled();
     m_rangeSizeCombo->setEnabled(!busy);
     m_domainStepSpin->setEnabled(!busy);
     m_encodeBtn->setEnabled(!busy && hasImageSource);

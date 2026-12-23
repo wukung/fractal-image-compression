@@ -51,8 +51,8 @@ bool parseRawSpec(const QString& spec, int& width, int& height, int& channels) {
 void printUsage() {
     std::cerr
         << "Usage: fic_cli --hwinfo\n"
-        << "       fic_cli [--ycbcr] [--backend <auto|cpu|metal|apple|nvidia|intel>] [--search <exhaustive|norm-pruned|fisher>] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
-        << "       fic_cli [--ycbcr] [--backend <auto|cpu|metal|apple|nvidia|intel>] [--search <exhaustive|norm-pruned|fisher>] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n";
+        << "       fic_cli [--ycbcr] [--fast] [--backend <auto|cpu|metal|apple|nvidia|intel>] [--search <exhaustive|norm-pruned|fisher|fast>] <input_image> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n"
+        << "       fic_cli [--ycbcr] [--fast] [--backend <auto|cpu|metal|apple|nvidia|intel>] [--search <exhaustive|norm-pruned|fisher|fast>] --raw <WxHxC> <input.raw> <output_image> [range_size=4] [domain_step=4] [decode_iters=10]\n";
 }
 
 void printHardwareInfo() {
@@ -92,6 +92,9 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--ycbcr") {
             useYCbCr = true;
             ++argIdx;
+        } else if (arg == "--fast") {
+            requestedSearch = fic::SearchStrategy::QuadrantClass; // Shorthand for --search fast
+            ++argIdx;
         } else if (arg == "--backend") {
             if (argIdx + 1 >= argc || !fic::parseBackendKey(argv[argIdx + 1], requestedBackend)) {
                 std::cerr << "Invalid backend name (expected auto, cpu, metal, apple, nvidia, or intel).\n";
@@ -101,7 +104,7 @@ int main(int argc, char* argv[]) {
             argIdx += 2;
         } else if (arg == "--search") {
             if (argIdx + 1 >= argc || !fic::parseSearchStrategyKey(argv[argIdx + 1], requestedSearch)) {
-                std::cerr << "Invalid search strategy (expected exhaustive, norm-pruned, or fisher).\n";
+                std::cerr << "Invalid search strategy (expected exhaustive, norm-pruned, fisher, or fast).\n";
                 printUsage();
                 return 1;
             }

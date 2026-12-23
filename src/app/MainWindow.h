@@ -65,6 +65,8 @@ private:
     void setColorModeCombo(fic::ColorSpace mode);
     [[nodiscard]] fic::ColorSpace currentColorSpace() const;
     [[nodiscard]] fic::ComputeBackend currentBackend() const;
+    [[nodiscard]] fic::SearchStrategy currentSearchStrategy() const;
+    void updateBackendEnabled();
     [[nodiscard]] bool isBusy() const noexcept;
     void updatePreviewLabels();
     void updateOriginalPreview();
@@ -79,6 +81,7 @@ private:
 
     QComboBox* m_colorModeCombo = nullptr;
     QComboBox* m_backendCombo = nullptr;
+    QComboBox* m_searchCombo = nullptr;
     QComboBox* m_rangeSizeCombo = nullptr;
     QSpinBox* m_domainStepSpin = nullptr;
     QSpinBox* m_iterationsSpin = nullptr;
@@ -101,6 +104,7 @@ private:
 
     QTimer* m_decodeTimer = nullptr;
     std::unique_ptr<fic::Decoder> m_decoder;
+    fic::Image m_decodedFrame; // Reused between animation steps, released after the last one
     int m_decodeTargetIters = 0;
     qint64 m_lastEncodeMs = -1;
     fic::ComputeBackend m_lastBackend = fic::ComputeBackend::Auto;

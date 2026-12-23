@@ -1,7 +1,10 @@
+#include "core/BlockOps.h"
 #include "core/Codec.h"
 #include "core/ComputeBackend.h"
+#include "core/CpuDomainSearch.h"
 #include "core/DomainPool.h"
 #include "core/DomainSearch.h"
+#include "core/Parallel.h"
 
 #include <algorithm>
 #include <atomic>
@@ -36,6 +39,20 @@ void* operator new(std::size_t size) {
 
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+// The CPU domain pool uses over-aligned storage, which must fail the same way.
+void* operator new(std::size_t size, std::align_val_t alignment) {
+    if (size < t_failAllocationsFrom) {
+        const std::size_t align = static_cast<std::size_t>(alignment);
+        if (void* p = std::aligned_alloc(align, (std::max<std::size_t>(size, 1) + align - 1) / align * align)) {
+            return p;
+        }
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -750,7 +767,7 @@ void testComputeBackend() {
 }
 
 void testCpuBatchAndSimdEdgeCases() {
-    // 1. Odd rangeSize (3 and 5) exercises AVX2 scalar tail (blockLen not multiple of 8).
+    // 1. Odd rangeSize (3 and 5) exercises block lengths that are not a multiple of 8.
     for (int r : {3, 5, 8}) {
         const int w = r * 5; // 5 blocks wide -> totalBlocks = 25 (not multiple of 4)
         const int h = r * 5;
@@ -844,8 +861,10 @@ void testDomainSearchStrategies() {
         fic::SearchStrategy parsed = fic::SearchStrategy::Exhaustive;
         check(fic::parseSearchStrategyKey(fic::searchStrategyShortKey(s), parsed) && parsed == s,
               "search strategy short key round-trips through parser");
-        auto searcher = fic::createDomainSearcher(s);
-        check(searcher != nullptr && searcher->strategy() == s,
+        const auto searcher = fic::createDomainSearcher(s);
+        check(s == fic::SearchStrategy::QuadrantClass
+                  ? searcher == nullptr
+                  : searcher != nullptr && searcher->strategy() == s,
               "createDomainSearcher returns matching strategy instance");
     }
     fic::SearchStrategy dummy = fic::SearchStrategy::Exhaustive;
@@ -1277,12 +1296,12 @@ void testReviewRegressions(const TempDir& tempDir) {
         const fic::Image src = makeSampleImage(128, 128, 1);
         fic::CompressionParams params;
         params.rangeSize = 4;
-        params.domainStep = 1; // ~7 MiB of pool pixels
+        params.domainStep = 1; // ~0.9 MiB of pool pixels
         params.backend = fic::ComputeBackend::Cpu;
         std::string err;
         bool threw = false;
         bool empty = false;
-        t_failAllocationsFrom = std::size_t{1} << 20;
+        t_failAllocationsFrom = std::size_t{1} << 19;
         try {
             empty = fic::encode(src, params, nullptr, nullptr, &err).empty();
         } catch (const std::bad_alloc&) {
@@ -1352,6 +1371,506 @@ void testReviewRegressions(const TempDir& tempDir) {
     }
 }
 
+// Compares both CPU kernels and the full encoder with a straightforward search
+// that applies symmetries on the domain side, as the decoder does.
+void testCpuSearchMatchesBruteForce() {
+    std::mt19937 rng(1234);
+    std::uniform_int_distribution<int> noise(0, 255);
+    constexpr float kMaxScale = 0.99f;
+
+    for (const int r : {2, 3, 4, 5, 8}) {
+        for (const int step : {1, 3, 4}) {
+            fic::Image src = makeSampleImage(r * 7, r * 6, 1);
+            fic::GrayImage& img = src.channels[0];
+            for (float& v : img.pixels) {
+                v = static_cast<float>(noise(rng));
+            }
+            // Flat corner so the pool drops some domains and lanes shift.
+            for (int y = 0; y < r * 3; ++y) {
+                for (int x = 0; x < r * 3; ++x) {
+                    img.at(x, y) = 50.0f;
+                }
+            }
+
+            const int len = r * r;
+            const int blocks = 7 * 6;
+            std::vector<float> ranges(static_cast<std::size_t>(blocks) * len);
+            std::vector<double> normSq(blocks, 0.0);
+            std::vector<double> expected(blocks);
+            for (int b = 0; b < blocks; ++b) {
+                float* rc = ranges.data() + static_cast<std::size_t>(b) * len;
+                double sum = 0.0;
+                for (int i = 0; i < len; ++i) {
+                    rc[i] = img.at(b % 7 * r + i % r, b / 7 * r + i / r);
+                    sum += rc[i];
+                }
+                for (int i = 0; i < len; ++i) {
+                    rc[i] -= static_cast<float>(sum / len);
+                    normSq[b] += static_cast<double>(rc[i]) * rc[i];
+                }
+                expected[b] = normSq[b];
+            }
+
+            std::vector<float> dom(len);
+            for (int dy = 0; dy + 2 * r <= img.height; dy += step) {
+                for (int dx = 0; dx + 2 * r <= img.width; dx += step) {
+                    fic::detail::downsampleDomain(img, dx, dy, r, dom.data());
+                    double mean = 0.0;
+                    for (float v : dom) mean += v / len;
+                    double dn = 0.0;
+                    for (float v : dom) dn += (v - mean) * (v - mean);
+                    if (dn <= 1e-6) continue;
+                    for (int sym = 0; sym < 8; ++sym) {
+                        for (int b = 0; b < blocks; ++b) {
+                            double dot = 0.0;
+                            for (int i = 0; i < len; ++i) {
+                                int ox = 0;
+                                int oy = 0;
+                                fic::detail::applySymmetry(sym, i % r, i / r, r, ox, oy);
+                                dot += (dom[i] - mean) * ranges[static_cast<std::size_t>(b) * len + oy * r + ox];
+                            }
+                            const double s = std::clamp(dot / dn, -double(kMaxScale), double(kMaxScale));
+                            expected[b] = std::min(expected[b], normSq[b] - 2.0 * s * dot + s * s * dn);
+                        }
+                    }
+                }
+            }
+
+            const auto near = [&](double err, int b) {
+                return std::fabs(err - expected[b]) <= 1e-4 * normSq[b] + 1e-2;
+            };
+
+            // Error of the block rebuilt from a transform, as the decoder applies it.
+            const auto rebuildError = [&](const fic::BlockTransform& t, int b) {
+                fic::detail::downsampleDomain(img, t.domainX, t.domainY, r, dom.data());
+                double err = 0.0;
+                for (int i = 0; i < len; ++i) {
+                    int ox = 0;
+                    int oy = 0;
+                    fic::detail::applySymmetry(t.symmetry, i % r, i / r, r, ox, oy);
+                    const double diff = t.scale * dom[i] + t.offset - img.at(b % 7 * r + ox, b / 7 * r + oy);
+                    err += diff * diff;
+                }
+                return err;
+            };
+
+            const auto pool = fic::detail::buildCompactDomainPool(img, r, step);
+            check(pool.valid && pool.domainCount > 0, "compact pool builds");
+            for (const auto level : {fic::detail::SimdLevel::Portable, fic::detail::detectSimdLevel()}) {
+                std::vector<float> scratch;
+                std::vector<fic::detail::RangeMatch> out(blocks);
+                check(fic::detail::searchCompactPool(
+                          pool, ranges.data(), blocks, kMaxScale, level, nullptr, scratch, out.data()),
+                      "compact pool search completes");
+                bool ok = true;
+                for (int b = 0; b < blocks; ++b) {
+                    const fic::detail::RangeMatch& m = out[b];
+                    ok = ok && near(normSq[b] + m.score, b);
+                    // The score alone would miss a wrong domain, symmetry, or scale.
+                    fic::BlockTransform t;
+                    const int rx = b % 7 * r;
+                    const int ry = b / 7 * r;
+                    t.offset = img.at(rx, ry) - ranges[static_cast<std::size_t>(b) * len]; // Block mean
+                    if (m.domainIndex >= 0) {
+                        t.domainX = pool.domainX[m.domainIndex];
+                        t.domainY = pool.domainY[m.domainIndex];
+                        t.symmetry = m.symmetry;
+                        t.scale = m.scale;
+                        t.offset -= m.scale * pool.means[m.domainIndex];
+                    }
+                    ok = ok && near(rebuildError(t, b), b);
+                }
+                check(ok, "CPU kernel match reproduces brute-force error");
+            }
+
+            // Canonical orientation must not change exhaustive results. The fast search
+            // must also be exhaustive when its 4 rows cannot reach 1024 candidates;
+            // with larger pools it may be worse than optimal but must stay consistent.
+            const auto classifiedPool = fic::detail::buildCompactDomainPool(img, r, step, nullptr, true);
+            check(classifiedPool.valid && classifiedPool.domainCount == pool.domainCount,
+                  "classified pool keeps every non-flat domain");
+            for (const bool fast : {false, true}) {
+                std::vector<float> scratch;
+                std::vector<fic::detail::RangeMatch> out(blocks);
+                const auto level = fic::detail::detectSimdLevel();
+                const bool done = fast
+                    ? fic::detail::searchClassifiedPool(
+                        classifiedPool, ranges.data(), blocks, kMaxScale, 2, level, nullptr, scratch, out.data())
+                    : fic::detail::searchCompactPool(
+                        classifiedPool, ranges.data(), blocks, kMaxScale, level, nullptr, scratch, out.data());
+                const bool exhaustive = !fast || pool.domainCount * 4 < 1024;
+                bool ok = done;
+                for (int b = 0; b < blocks && ok; ++b) {
+                    const fic::detail::RangeMatch& m = out[b];
+                    fic::BlockTransform t;
+                    t.offset = img.at(b % 7 * r, b / 7 * r) - ranges[static_cast<std::size_t>(b) * len];
+                    if (m.domainIndex >= 0) {
+                        t.domainX = classifiedPool.domainX[m.domainIndex];
+                        t.domainY = classifiedPool.domainY[m.domainIndex];
+                        t.symmetry = m.symmetry;
+                        t.scale = m.scale;
+                        t.offset -= m.scale * classifiedPool.means[m.domainIndex];
+                    }
+                    const double tol = 1e-4 * normSq[b] + 1e-2;
+                    const double err = normSq[b] + m.score;
+                    ok = std::fabs(rebuildError(t, b) - err) <= tol
+                        && err >= expected[b] - tol && (!exhaustive || near(err, b));
+                }
+                check(ok, "classified pool search matches brute force");
+            }
+
+            // End to end: the stored transform must reproduce the optimal error.
+            for (const int threads : {1, 4}) {
+                fic::CompressionParams params;
+                params.rangeSize = r;
+                params.domainStep = step;
+                params.maxScale = kMaxScale;
+                params.threads = threads;
+                params.backend = fic::ComputeBackend::Cpu;
+                const fic::CompressedImage enc = fic::encode(src, params);
+                check(enc.hasValidShape(), "brute-force comparison encode valid");
+                if (!enc.hasValidShape()) continue;
+                bool ok = true;
+                for (int b = 0; b < blocks; ++b) {
+                    ok = ok && near(rebuildError(enc.channels[0][b], b), b);
+                }
+                check(ok, "encoded transform error matches brute force");
+            }
+        }
+    }
+
+    // maxScale = 0 leaves only constant blocks, which must keep the block mean.
+    fic::Image src = makeSampleImage(16, 16, 1);
+    fic::CompressionParams params;
+    params.maxScale = 0.0f;
+    params.backend = fic::ComputeBackend::Cpu;
+    const fic::CompressedImage enc = fic::encode(src, params);
+    float sum = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        sum += src.channels[0].at(i % 4, i / 4);
+    }
+    check(enc.hasValidShape() && enc.channels[0][0].scale == 0.0f
+              && std::fabs(enc.channels[0][0].offset - sum / 16.0f) < 1e-3f,
+          "maxScale=0 encodes the block mean");
+
+    // A 1px checkerboard downsamples to flat domains while its range blocks are not flat.
+    fic::Image checker = makeSampleImage(32, 32, 1);
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            checker.channels[0].at(x, y) = ((x + y) % 2 == 0) ? 0.0f : 200.0f;
+        }
+    }
+    for (const auto backend : {fic::ComputeBackend::Cpu, fic::ComputeBackend::Auto}) {
+        fic::CompressionParams checkerParams;
+        checkerParams.backend = backend;
+        const fic::CompressedImage checkerEnc = fic::encode(checker, checkerParams);
+        check(checkerEnc.hasValidShape() && checkerEnc.channels[0][0].scale == 0.0f
+                  && std::fabs(checkerEnc.channels[0][0].offset - 100.0f) < 1e-3f,
+              "all-flat domain pool encodes the block mean");
+    }
+
+    // Non-finite pixels must not leak into transforms and invalidate the encoding.
+    for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        for (const auto backend : {fic::ComputeBackend::Cpu, fic::ComputeBackend::Auto}) {
+            fic::Image badImg = makeSampleImage(32, 32, 1);
+            badImg.channels[0].at(1, 1) = bad;
+            fic::CompressionParams badParams;
+            badParams.backend = backend;
+            check(fic::encode(badImg, badParams).hasValidShape(), "non-finite pixel keeps encoding valid");
+        }
+    }
+
+    const std::atomic<bool> cancelled{true};
+    check(!fic::detail::buildCompactDomainPool(src.channels[0], 4, 1, &cancelled).valid,
+          "compact pool build respects cancelFlag");
+}
+
+// Checks that the fast search finds the best candidate among exactly those domains
+// whose transformed quadrant order equals the range's order or its reverse.
+void testClassifiedSearch() {
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<float> noise(0.0f, 255.0f); // Continuous, so no quadrant ties
+    constexpr float kMaxScale = 0.99f;
+    constexpr int kRanges = 24;
+
+    for (const int r : {4, 5}) {
+        fic::GrayImage img;
+        img.width = 150;
+        img.height = 150;
+        img.pixels.resize(150u * 150u);
+        for (float& v : img.pixels) {
+            v = noise(rng);
+        }
+        const int len = r * r;
+
+        // Brightness rank of each quadrant, ignoring the middle row/column of odd sizes.
+        const auto quadrantRanks = [r](const std::vector<float>& block) {
+            float sum[4] = {};
+            for (int y = 0; y < r; ++y) {
+                for (int x = 0; x < r; ++x) {
+                    if (2 * x + 1 != r && 2 * y + 1 != r) {
+                        sum[(2 * y > r ? 2 : 0) + (2 * x > r ? 1 : 0)
+                            + (2 * y == r ? 2 : 0) + (2 * x == r ? 1 : 0)] += block[y * r + x];
+                    }
+                }
+            }
+            std::vector<int> ranks(4, 0);
+            for (int a = 0; a < 4; ++a) {
+                for (int b = 0; b < 4; ++b) {
+                    ranks[a] += sum[b] < sum[a] ? 1 : 0;
+                }
+            }
+            return ranks;
+        };
+
+        std::vector<float> ranges(static_cast<std::size_t>(kRanges) * len);
+        std::vector<std::vector<int>> rangeRanks;
+        for (int b = 0; b < kRanges; ++b) {
+            std::vector<float> block(len);
+            float mean = 0.0f;
+            for (int i = 0; i < len; ++i) {
+                block[i] = img.at(b * r + i % r, b * r + i / r);
+                mean += block[i] / static_cast<float>(len);
+            }
+            for (int i = 0; i < len; ++i) {
+                block[i] -= mean;
+                ranges[static_cast<std::size_t>(b) * len + i] = block[i];
+            }
+            rangeRanks.push_back(quadrantRanks(block));
+        }
+
+        std::vector<double> expected(kRanges, 0.0);
+        std::vector<float> dom(len);
+        std::vector<float> placed(len);
+        for (int dy = 0; dy + 2 * r <= img.height; dy += 2) {
+            for (int dx = 0; dx + 2 * r <= img.width; dx += 2) {
+                fic::detail::downsampleDomain(img, dx, dy, r, dom.data());
+                double mean = 0.0;
+                for (float v : dom) mean += v / len;
+                for (int sym = 0; sym < 8; ++sym) {
+                    double dn = 0.0;
+                    for (int i = 0; i < len; ++i) {
+                        int ox = 0;
+                        int oy = 0;
+                        fic::detail::applySymmetry(sym, i % r, i / r, r, ox, oy);
+                        placed[oy * r + ox] = static_cast<float>(dom[i] - mean);
+                        dn += (dom[i] - mean) * (dom[i] - mean);
+                    }
+                    const std::vector<int> ranks = quadrantRanks(placed);
+                    std::vector<int> reversed(4);
+                    for (int q = 0; q < 4; ++q) reversed[q] = 3 - ranks[q];
+                    for (int b = 0; b < kRanges; ++b) {
+                        if (ranks != rangeRanks[b] && reversed != rangeRanks[b]) continue;
+                        double dot = 0.0;
+                        for (int i = 0; i < len; ++i) {
+                            dot += static_cast<double>(placed[i]) * ranges[static_cast<std::size_t>(b) * len + i];
+                        }
+                        const double s = std::clamp(dot / dn, -double(kMaxScale), double(kMaxScale));
+                        expected[b] = std::min(expected[b], s * s * dn - 2.0 * s * dot);
+                    }
+                }
+            }
+        }
+
+        const auto pool = fic::detail::buildCompactDomainPool(img, r, 2, nullptr, true);
+        std::vector<float> scratch;
+        for (const auto level : {fic::detail::SimdLevel::Portable, fic::detail::detectSimdLevel()}) {
+            std::vector<std::vector<fic::detail::RangeMatch>> results;
+            for (int orderings = 1; orderings <= 4; ++orderings) {
+                results.emplace_back(kRanges);
+                check(fic::detail::searchClassifiedPool(
+                          pool, ranges.data(), kRanges, kMaxScale, orderings, level, nullptr,
+                          scratch, results.back().data()),
+                      "classified search completes");
+            }
+            std::vector<fic::detail::RangeMatch> full(kRanges);
+            fic::detail::searchCompactPool(
+                pool, ranges.data(), kRanges, kMaxScale, level, nullptr, scratch, full.data());
+
+            bool matches = true;
+            bool improves = true;
+            int worseThanFull = 0;
+            for (int b = 0; b < kRanges; ++b) {
+                const double tol = 1e-4 * std::fabs(expected[b]) + 1e-2;
+                matches = matches && std::fabs(results[0][b].score - expected[b]) <= tol;
+                for (int k = 1; k < 4; ++k) {
+                    improves = improves && results[k][b].score <= results[k - 1][b].score + tol;
+                }
+                improves = improves && full[b].score <= results[3][b].score + tol;
+                worseThanFull += results[0][b].score > full[b].score + tol ? 1 : 0;
+            }
+            check(matches, "fast search finds the best candidate of the same quadrant order");
+            check(improves, "extra orderings only add candidates");
+            check(worseThanFull > 0, "test exercises the pruned path, not the exhaustive fallback");
+        }
+
+        const std::atomic<bool> cancelled{true};
+        std::vector<fic::detail::RangeMatch> out(kRanges);
+        check(!fic::detail::searchClassifiedPool(
+                  pool, ranges.data(), kRanges, kMaxScale, 2, fic::detail::detectSimdLevel(), &cancelled,
+                  scratch, out.data()),
+              "classified search respects cancelFlag");
+    }
+
+    // End to end: valid, CPU-only, independent of thread count, and close to full quality.
+    fic::Image src = makeSampleImage(200, 200, 1);
+    for (int y = 0; y < 200; ++y) {
+        for (int x = 0; x < 200; ++x) {
+            src.channels[0].at(x, y) = 128.0f
+                + 60.0f * std::sin(0.11f * static_cast<float>(x) + 0.0007f * static_cast<float>(x * y))
+                + 50.0f * std::cos(0.17f * static_cast<float>(y));
+        }
+    }
+    fic::CompressionParams params;
+    params.backend = fic::ComputeBackend::Cpu;
+    const double fullPsnr = fic::computePsnr(src, fic::decode(fic::encode(src, params)));
+    params.backend = fic::ComputeBackend::Auto;
+    params.searchStrategy = fic::SearchStrategy::QuadrantClass;
+    params.threads = 1;
+    const fic::CompressedImage one = fic::encode(src, params);
+    params.threads = 4;
+    const fic::CompressedImage four = fic::encode(src, params);
+    check(one.hasValidShape() && four.hasValidShape(), "fast encode valid");
+    check(one.backendUsed == fic::ComputeBackend::Cpu, "fast encode reports the CPU backend");
+    check(fic::computePsnr(src, fic::decode(one)) > fullPsnr - 1.0, "fast encode stays close to full PSNR");
+    bool same = one.totalBlocks() == four.totalBlocks();
+    for (std::size_t i = 0; same && i < one.channels[0].size(); ++i) {
+        const auto& a = one.channels[0][i];
+        const auto& b = four.channels[0][i];
+        same = a.domainX == b.domainX && a.domainY == b.domainY && a.symmetry == b.symmetry
+            && a.scale == b.scale && a.offset == b.offset;
+    }
+    check(same, "fast encode does not depend on thread count");
+
+    fic::Image badImg = src;
+    badImg.channels[0].at(9, 9) = std::numeric_limits<float>::quiet_NaN();
+    check(fic::encode(badImg, params).hasValidShape(), "fast encode handles non-finite pixels");
+}
+
+void testParallelRows() {
+    constexpr std::size_t kBig = fic::detail::kMinPixelsPerThread;
+    for (const int rows : {0, 1, 2, 7, 100}) {
+        for (const int threads : {0, 1, 3, 16, 200}) {
+            for (const std::size_t pixelsPerRow : {std::size_t{1}, kBig}) {
+                std::vector<std::atomic<int>> visits(rows);
+                std::atomic<int> calls{0};
+                fic::detail::parallelRows(rows, pixelsPerRow, threads, [&](int begin, int end) {
+                    ++calls;
+                    for (int i = begin; i < end; ++i) ++visits[i];
+                });
+                bool once = true;
+                for (const auto& v : visits) once = once && v == 1;
+                check(once, "parallelRows visits every row exactly once");
+                if (threads > 0) {
+                    const int expected = pixelsPerRow == kBig ? std::min(threads, rows) : std::min(1, rows);
+                    check(calls == expected, "parallelRows splits by thread limit and work size");
+                }
+            }
+        }
+    }
+}
+
+// Compares the decoder with a direct implementation of the decoding formula.
+void testDecodeMatchesReference() {
+    std::mt19937 rng(7);
+    for (const auto colorSpace : {fic::ColorSpace::Grayscale, fic::ColorSpace::Rgb, fic::ColorSpace::YCbCr420}) {
+        for (const int r : {2, 3, 4, 8}) {
+            fic::CompressedImage enc;
+            enc.rangeSize = r;
+            enc.domainSize = r * 2;
+            enc.domainStep = 1;
+            enc.colorSpace = colorSpace;
+            enc.width = 400 / (r * 2) * (r * 2); // Large enough to use several threads
+            enc.height = 360 / (r * 2) * (r * 2);
+            enc.channels.resize(colorSpace == fic::ColorSpace::Grayscale ? 1 : 3);
+            for (int c = 0; c < enc.channelCount(); ++c) {
+                enc.channels[c].resize(enc.expectedBlocksForChannel(c));
+                for (auto& t : enc.channels[c]) {
+                    t.domainX = static_cast<std::uint16_t>(rng() % (enc.planeWidth(c) - 2 * r + 1));
+                    t.domainY = static_cast<std::uint16_t>(rng() % (enc.planeHeight(c) - 2 * r + 1));
+                    t.symmetry = static_cast<std::uint8_t>(rng() % 8);
+                    t.scale = static_cast<float>(static_cast<int>(rng() % 199) - 99) / 100.0f;
+                    t.offset = static_cast<float>(rng() % 256);
+                }
+            }
+
+            std::vector<fic::GrayImage> planes(enc.channelCount());
+            for (int c = 0; c < enc.channelCount(); ++c) {
+                fic::GrayImage& cur = planes[c];
+                cur.width = enc.planeWidth(c);
+                cur.height = enc.planeHeight(c);
+                cur.pixels.assign(static_cast<std::size_t>(cur.width) * cur.height, 128.0f);
+                std::vector<float> dom(static_cast<std::size_t>(r) * r);
+                for (int iter = 0; iter < 3; ++iter) {
+                    fic::GrayImage next = cur;
+                    for (std::size_t b = 0; b < enc.channels[c].size(); ++b) {
+                        const auto& t = enc.channels[c][b];
+                        fic::detail::downsampleDomain(cur, t.domainX, t.domainY, r, dom.data());
+                        const int rx = static_cast<int>(b) % enc.gridWidth(c) * r;
+                        const int ry = static_cast<int>(b) / enc.gridWidth(c) * r;
+                        for (int i = 0; i < r * r; ++i) {
+                            int ox = 0;
+                            int oy = 0;
+                            fic::detail::applySymmetry(t.symmetry, i % r, i / r, r, ox, oy);
+                            next.at(rx + ox, ry + oy) = std::clamp(t.scale * dom[i] + t.offset, 0.0f, 255.0f);
+                        }
+                    }
+                    cur = std::move(next);
+                }
+            }
+
+            fic::Decoder single(enc, 1);
+            fic::Decoder multi(enc, 5);
+            fic::Image reused = makeSampleImage(8, 8, 1); // Wrong shape on purpose
+            for (int iter = 0; iter < 3; ++iter) {
+                single.stepOne();
+                multi.stepOne();
+                multi.currentImage(reused);
+            }
+            const fic::Image one = single.currentImage();
+            check(one.hasValidShape() && reused.hasValidShape(), "reference decode shapes valid");
+            bool sameThreads = one.channelCount() == reused.channelCount();
+            for (int c = 0; sameThreads && c < one.channelCount(); ++c) {
+                sameThreads = one.channels[c].pixels == reused.channels[c].pixels;
+            }
+            check(sameThreads, "decode output does not depend on thread count or buffer reuse");
+
+            const auto chroma = [](const fic::GrayImage& p, int x, int y) {
+                const float fx = std::clamp((x + 0.5f) / 2.0f - 0.5f, 0.0f, p.width - 1.0f);
+                const float fy = std::clamp((y + 0.5f) / 2.0f - 0.5f, 0.0f, p.height - 1.0f);
+                const int x0 = static_cast<int>(fx);
+                const int y0 = static_cast<int>(fy);
+                const int x1 = std::min(x0 + 1, p.width - 1);
+                const int y1 = std::min(y0 + 1, p.height - 1);
+                const float top = p.at(x0, y0) + (p.at(x1, y0) - p.at(x0, y0)) * (fx - x0);
+                const float bot = p.at(x0, y1) + (p.at(x1, y1) - p.at(x0, y1)) * (fx - x0);
+                return top + (bot - top) * (fy - y0) - 128.0f;
+            };
+            float maxDiff = 0.0f;
+            for (int y = 0; y < enc.height; ++y) {
+                for (int x = 0; x < enc.width; ++x) {
+                    float expected[3] = {};
+                    if (colorSpace == fic::ColorSpace::YCbCr420) {
+                        const float luma = planes[0].at(x, y);
+                        const float cb = chroma(planes[1], x, y);
+                        const float cr = chroma(planes[2], x, y);
+                        expected[0] = luma + 1.402f * cr;
+                        expected[1] = luma - 0.344136f * cb - 0.714136f * cr;
+                        expected[2] = luma + 1.772f * cb;
+                    } else {
+                        for (int c = 0; c < enc.channelCount(); ++c) expected[c] = planes[c].at(x, y);
+                    }
+                    for (int c = 0; c < one.channelCount(); ++c) {
+                        maxDiff = std::max(maxDiff, std::fabs(
+                            std::clamp(expected[c], 0.0f, 255.0f) - one.channels[c].at(x, y)));
+                    }
+                }
+            }
+            check(maxDiff < 1e-2f, "decode matches the reference formula");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1366,6 +1885,10 @@ int main() {
     testCpuBatchAndSimdEdgeCases();
     testDomainSearchStrategies();
     testReviewRegressions(tempDir);
+    testCpuSearchMatchesBruteForce();
+    testClassifiedSearch();
+    testParallelRows();
+    testDecodeMatchesReference();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed.\n";

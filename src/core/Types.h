@@ -86,6 +86,7 @@ enum class SearchStrategy : std::uint8_t {
     Exhaustive = 0,
     NormPruned = 1,
     FisherClass = 2,
+    QuadrantClass = 3, // "fast": canonical 3-class quadrant search with one near-tie ordering
 };
 
 struct CompressionParams {

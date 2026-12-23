@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/BlockOps.h"
 #include "core/Types.h"
 
 #include <algorithm>
@@ -11,9 +12,6 @@
 #include <vector>
 
 namespace fic {
-
-// Minimum centered L2 squared norm below which a block is treated as flat.
-inline constexpr float kVarianceEpsilon = 1e-6f;
 
 // Precomputed 1D domain pool to avoid repeating DC/offset math during search.
 // Shared across all IDomainSearcher implementations and SIMD/GPU backends.
@@ -88,7 +86,8 @@ public:
         const SearchQuery& query) const noexcept = 0;
 };
 
-// Factory returning a fresh searcher instance for the requested strategy.
+// Factory returning a fresh searcher instance for the requested strategy, or null
+// for strategies that search a CompactDomainPool instead of a DomainPool.
 std::unique_ptr<IDomainSearcher> createDomainSearcher(SearchStrategy strategy);
 
 // Lists all compiled search strategies.
@@ -97,7 +96,7 @@ const std::vector<SearchStrategy>& availableSearchStrategies();
 // Human-readable name for logs and UI.
 const char* searchStrategyName(SearchStrategy strategy) noexcept;
 
-// Short CLI key ("exhaustive", "norm-pruned", "fisher").
+// Short CLI key ("exhaustive", "norm-pruned", "fisher", "fast").
 const char* searchStrategyShortKey(SearchStrategy strategy) noexcept;
 
 // Returns true if the given search strategy can run on GPU/BLAS backends.

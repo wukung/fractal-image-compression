@@ -492,6 +492,8 @@ std::unique_ptr<IDomainSearcher> createDomainSearcher(SearchStrategy strategy) {
         return std::make_unique<NormPrunedSearcher>();
     case SearchStrategy::FisherClass:
         return std::make_unique<FisherClassSearcher>();
+    case SearchStrategy::QuadrantClass:
+        return nullptr; // Searches a classified CompactDomainPool instead
     case SearchStrategy::Exhaustive:
     default:
         return std::make_unique<ExhaustiveSearcher>();
@@ -503,6 +505,7 @@ const std::vector<SearchStrategy>& availableSearchStrategies() {
         SearchStrategy::Exhaustive,
         SearchStrategy::NormPruned,
         SearchStrategy::FisherClass,
+        SearchStrategy::QuadrantClass,
     };
     return kStrategies;
 }
@@ -512,6 +515,7 @@ const char* searchStrategyName(SearchStrategy strategy) noexcept {
     case SearchStrategy::Exhaustive:  return "Exhaustive";
     case SearchStrategy::NormPruned:  return "Norm-Pruned (Exact)";
     case SearchStrategy::FisherClass: return "Fisher 24-Class";
+    case SearchStrategy::QuadrantClass: return "Fast (Quadrant Class)";
     }
     return "Exhaustive";
 }
@@ -521,6 +525,7 @@ const char* searchStrategyShortKey(SearchStrategy strategy) noexcept {
     case SearchStrategy::Exhaustive:  return "exhaustive";
     case SearchStrategy::NormPruned:  return "norm-pruned";
     case SearchStrategy::FisherClass: return "fisher";
+    case SearchStrategy::QuadrantClass: return "fast";
     }
     return "exhaustive";
 }
@@ -547,6 +552,11 @@ bool parseSearchStrategyKey(std::string_view key, SearchStrategy& out) noexcept 
         || equalsIgnoreCaseAscii(key, "fisher24")
         || equalsIgnoreCaseAscii(key, "quadrant")) {
         out = SearchStrategy::FisherClass;
+        return true;
+    }
+    if (equalsIgnoreCaseAscii(key, "fast")
+        || equalsIgnoreCaseAscii(key, "classified")) {
+        out = SearchStrategy::QuadrantClass;
         return true;
     }
     return false;
