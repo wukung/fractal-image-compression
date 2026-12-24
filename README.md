@@ -10,7 +10,7 @@ A C++20 implementation of Fractal Image Compression (PIFS) with a Qt6 Widgets GU
 - Serializes eligible encodings to quantized bit-packed `.fic` v4 (dynamic domain-index bit widths, 3-bit symmetry, 6-bit scale, 8-bit offset) with backward-compatible `.fic` v1/v2/v3 loading and fallback. Quadtree images use `.fic` v5, which stores exactly what the encoder returned. Note: in-memory `decode()` uses unquantized float transforms while `serializedSizeBytes()` reports the quantized v4 size when eligible.
 - Lightweight CLI (`fic_cli`) for quick testing and benchmarking.
 
-See [Tech.html](Tech.html) for the technical log of improvements, issues, and decisions (Traditional Chinese).
+See [doc/Tech.html](doc/Tech.html) for the technical log of improvements, issues, and decisions (Traditional Chinese).
 
 ## Build
 

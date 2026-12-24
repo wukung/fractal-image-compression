@@ -104,7 +104,7 @@ const StrategyInfo kStrategies[] = {
     {SearchStrategy::FisherClass, "fisher", "Fisher 24-Class", {"fisher24", "quadrant"}, false,
         []() -> SearcherPtr { return std::make_unique<QuadrantSearcher>(1); }},
     // Two orderings recover most of the quality lost to near-tie quadrants; more
-    // cost time for little gain (see T4 in Tech.html).
+    // cost time for little gain (see T4 in doc/Tech.html).
     {SearchStrategy::QuadrantClass, "fast", "Fast (Quadrant Class)", {"classified"}, false,
         []() -> SearcherPtr { return std::make_unique<QuadrantSearcher>(2); }},
     {SearchStrategy::KdTree, "kd-tree", "KD-Tree (Nearest Neighbor)", {"kdtree", "saupe", "nn"}, false,
