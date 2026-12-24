@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2026-12-23 夜間工作：決策、架構與流程</title>
+<style>
+:root { color-scheme: light dark; --bg:#fff; --fg:#1d2328; --muted:#5b6670; --line:#d5dbe0; --soft:#f3f5f7; --link:#0b61a4; --ok:#1a7040; --todo:#8a5300; }
+@media (prefers-color-scheme: dark) { :root { --bg:#15191d; --fg:#e3e7ea; --muted:#9ba6af; --line:#353d44; --soft:#1f252a; --link:#78b7ee; --ok:#6fcf97; --todo:#e5b567; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font:1rem/1.75 system-ui,"Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif; }
+h1 { font-size:1.8rem; line-height:1.3; margin:0 0 .25rem; }
+h2 { font-size:1.35rem; margin:3rem 0 .75rem; padding-top:1rem; border-top:1px solid var(--line); }
+h3 { font-size:1.08rem; margin:1.75rem 0 .4rem; }
+p, ul, ol { max-width:46rem; margin:.5rem 0; }
+a { color:var(--link); }
+.layout { max-width:80rem; margin:0 auto; padding:2.5rem 1.25rem 5rem; }
+main { min-width:0; }
+.toc { font-size:.92rem; line-height:1.5; margin-bottom:2rem; padding-bottom:1rem; border-bottom:1px solid var(--line); }
+.toc p { margin:0 0 .4rem; color:var(--muted); font-weight:600; }
+.toc ul { list-style:none; margin:0; padding:0; }
+.toc ul ul { display:none; }
+.toc a { display:block; padding:.25rem .75rem; color:var(--fg); text-decoration:none; border-left:2px solid var(--line); }
+.toc a:hover { color:var(--link); }
+.toc a[aria-current] { color:var(--link); border-left-color:var(--link); font-weight:600; }
+@media (min-width:60rem) {
+  .layout { display:grid; grid-template-columns:13rem minmax(0,1fr); gap:3rem; }
+  .toc { position:sticky; top:0; align-self:start; max-height:100vh; overflow-y:auto; margin:0; padding:.5rem 0 1rem; border:0; }
+  .toc ul ul { display:block; }
+  .toc ul ul a { padding-left:1.75rem; color:var(--muted); }
+  .toc ul ul a[aria-current] { color:var(--link); }
+}
+@media print { .toc { display:none; } .layout { display:block; } }
+code { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:.88em; background:var(--soft); padding:.1em .3em; border-radius:3px; overflow-wrap:anywhere; }
+pre { background:var(--soft); padding:.9rem 1rem; overflow-x:auto; line-height:1.5; }
+pre code { padding:0; overflow-wrap:normal; }
+.scroll { overflow-x:auto; margin:.9rem 0; }
+table { border-collapse:collapse; width:100%; font-size:.93rem; line-height:1.55; }
+th, td { text-align:left; vertical-align:top; padding:.5rem .75rem .5rem 0; border-bottom:1px solid var(--line); }
+th { color:var(--muted); white-space:nowrap; }
+.n { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.muted { color:var(--muted); }
+.done, .todo { font-weight:600; white-space:nowrap; }
+.done { color:var(--ok); } .todo { color:var(--todo); }
+figure { margin:1.25rem 0; }
+figcaption { color:var(--muted); font-size:.92rem; margin-top:.4rem; max-width:46rem; }
+svg { display:block; width:100%; min-width:46rem; height:auto; font-family:inherit; }
+svg rect { fill:var(--bg); stroke:var(--muted); }
+svg rect.new { stroke:var(--link); stroke-width:2.5; }
+svg rect.soft { fill:var(--soft); stroke:var(--line); }
+svg text { fill:var(--fg); font-size:14px; text-anchor:middle; }
+svg text.t { font-weight:600; }
+svg text.s { fill:var(--muted); font-size:12.5px; }
+svg text.l { text-anchor:start; }
+svg path { fill:none; stroke:var(--muted); stroke-width:1.5; }
+svg path.d { stroke-dasharray:5 4; }
+svg marker path { fill:var(--muted); stroke:none; }
+svg circle { fill:var(--link); }
+</style>
+</head>
+<body>
+<div class="layout">
+<nav class="toc" aria-label="目錄">
+<p>目錄</p>
+<ul>
+<li><a href="#summary">結論</a></li>
+<li><a href="#orders">你的命令與結果</a></li>
+<li><a href="#decisions">做了哪些決策</a>
+<ul>
+<li><a href="#d-merge">合併</a></li>
+<li><a href="#d-arch">架構整理</a></li>
+<li><a href="#d-methods">三個方法的選擇</a></li>
+<li><a href="#d-kd">kd-tree 的設計決策</a></li>
+<li><a href="#d-qt">Quadtree 的設計決策</a></li>
+<li><a href="#d-db">去塊濾波的設計決策</a></li>
+<li><a href="#d-extra">命令之外的改動</a></li>
+</ul>
+</li>
+<li><a href="#architecture">現有架構</a>
+<ul>
+<li><a href="#a-rules">讀圖重點</a></li>
+<li><a href="#a-strategies">搜尋策略</a></li>
+<li><a href="#a-extend">新增一種策略</a></li>
+</ul>
+</li>
+<li><a href="#flow">執行流程</a>
+<ul>
+<li><a href="#f-encode">編碼</a></li>
+<li><a href="#f-search">CPU 如何搜尋一個 plane</a></li>
+<li><a href="#f-decode">解碼</a></li>
+</ul>
+</li>
+<li><a href="#format">.fic 格式</a></li>
+<li><a href="#usage">使用方式</a></li>
+<li><a href="#verification">驗證與 review</a></li>
+<li><a href="#limits">限制與待辦</a>
+<ul>
+<li><a href="#l-you">需要你處理</a></li>
+<li><a href="#l-known">已知限制</a></li>
+<li><a href="#l-next">可以接著做</a></li>
+</ul>
+</li>
+</ul>
+</nav>
+<main>
+<h1>2026-12-23 夜間工作：決策、架構與流程</h1>
+<p class="muted">Fractal Image Compression，對應 commit <code>488a8a1</code>。完整數據見 <a href="Tech.html">Tech.html</a>。</p>
+<h2 id="summary">結論</h2>
+<p>三個分支都已合併到 <code>main</code>，程式架構整理完成，並加入三個可在 GUI 與 CLI 選用的方法。core 與 Qt 測試都通過。<code>main</code> 已在 2026-12-24 06:23 推到 <code>origin/main</code>。這次 push 不是我執行的。</p>
+<ul>
+<li><strong>合併：</strong>CPU 全搜由 1,232 ms 降為 656 ms，畫質不變。</li>
+<li><strong>架構：</strong>五種 CPU 搜尋策略共用一個介面；<code>Codec.cpp</code> 拆成四個檔案。</li>
+<li><strong>新方法：</strong>kd-tree 搜尋、quadtree 分割、去塊濾波，彼此獨立，可以任意搭配。</li>
+</ul>
+<p>除非另外註明，本文數據都在 M1 Pro、10 threads 上量測，影像是 boat 512² 灰階。「4 / 1」表示 range 4、domain step 1。</p>
+
+<h2 id="orders">你的命令與結果</h2>
+<div class="scroll"><table>
+<thead><tr><th>命令</th><th>結果</th></tr></thead>
+<tbody>
+<tr><td>1. 合併所有分支</td><td>完成。沒有刪除任何分支。</td></tr>
+<tr><td>2. 決策與修改記錄到 Tech.html</td><td>完成，見 <a href="Tech.html#t9">T9</a> 至 <a href="Tech.html#t13">T13</a>。</td></tr>
+<tr><td>3. 每輪修改都做 headless review，修正 Medium 以上</td><td>做了 4 輪，找到的 2 個 Medium 都已修正。</td></tr>
+<tr><td>4. 可使用其他 AI agent</td><td>沒有使用。Codex 沒有安裝；agy 與 grok 有安裝，但判斷不需要。review 用的是 Claude Opus 5.5。</td></tr>
+<tr><td>5. 可重置兩次 token 額度</td><td>沒有用到。</td></tr>
+<tr><td>6. 檢查並改善架構</td><td>完成，見<a href="#d-arch">架構整理的決策</a>。</td></tr>
+<tr><td>7. 找三個有用的方法，模組化並可選用</td><td>完成，見<a href="#d-methods">方法的選擇</a>。</td></tr>
+<tr><td>8. 自行決定</td><td>所有決策列在下一節，沒有保留待確認的設計問題。</td></tr>
+</tbody></table></div>
+
+<h2 id="decisions">做了哪些決策</h2>
+<p>工作依「合併、整理架構、加入方法」的順序進行，每一段都先測試與 review，再併回 <code>main</code>。</p>
+<figure><div class="scroll"><svg viewBox="0 0 920 190" role="img" aria-label="分支合併的順序"><defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z"/></marker></defs><path d="M60 50 L850 50"/>
+<path d="M60 50 L110 130 L370 130 L530 50"/>
+<path d="M530 50 L560 130 L650 130 L690 50"/>
+<path d="M690 50 L720 130 L810 130 L850 50"/>
+<circle cx="60" cy="50" r="6"/>
+<text x="60" y="20" class="t">7ca47c5</text>
+<text x="60" y="38" class="s">分岔點</text>
+<circle cx="230" cy="50" r="6"/>
+<text x="230" y="20" class="t">d273510</text>
+<text x="230" y="38" class="s">fix 分支</text>
+<circle cx="370" cy="50" r="6"/>
+<text x="370" y="20" class="t">50972df</text>
+<text x="370" y="38" class="s">tech.html 改名</text>
+<circle cx="530" cy="50" r="6"/>
+<text x="530" y="20" class="t">2f11a20</text>
+<text x="530" y="38" class="s">合併分支</text>
+<circle cx="690" cy="50" r="6"/>
+<text x="690" y="20" class="t">d3f8590</text>
+<text x="690" y="38" class="s">合併架構整理</text>
+<circle cx="850" cy="50" r="6"/>
+<text x="850" y="20" class="t">488a8a1</text>
+<text x="850" y="38" class="s">合併三個方法</text>
+<circle cx="150" cy="130" r="5"/>
+<text x="150" y="155" class="s">dc4c0f6</text>
+<circle cx="240" cy="130" r="5"/>
+<text x="240" y="155" class="s">b4e62a4</text>
+<circle cx="330" cy="130" r="5"/>
+<text x="330" y="155" class="s">b37ef0a</text>
+<circle cx="605" cy="130" r="5"/>
+<text x="605" y="155" class="s">b86da73</text>
+<circle cx="740" cy="130" r="5"/>
+<text x="740" y="155" class="s">2212845</text>
+<circle cx="805" cy="130" r="5"/>
+<text x="805" y="155" class="s">d53a081</text>
+<text x="240" y="176" class="s">feature/parallel-decode</text>
+<text x="605" y="176" class="s">refactor/architecture</text>
+<text x="770" y="176" class="s">feature/fractal-methods</text></svg></div><figcaption>上排是 <code>main</code>，省略了分岔點與 <code>d273510</code> 之間的 3 個 commit。<code>feature/cpu-compact-domain-search</code> 已包含在 <code>feature/parallel-decode</code> 裡。</figcaption></figure>
+<h3 id="d-merge">合併</h3>
+<p>兩邊都重寫了 CPU 搜尋，也各自加了選擇搜尋方式的參數，共 7 個檔案衝突。</p>
+<div class="scroll"><table>
+<thead><tr><th>決策</th><th>理由與代價</th></tr></thead>
+<tbody>
+<tr><td>先把 <code>tech.html</code> 改名為 <code>Tech-domain-searcher.html</code></td><td>它與 <code>Tech.html</code> 只差大小寫，在 macOS 上會互相覆蓋。</td></tr>
+<tr><td><code>SearchMode</code> 併入 <code>SearchStrategy</code></td><td>兩者是同一個概念。<code>--fast</code> 保留為 <code>--search fast</code> 的簡寫。</td></tr>
+<tr><td>CPU 全搜採用分支的 SIMD panel 版本</td><td>比 <code>main</code> 原本的 AVX2 版本快近一倍，且不限 x86。</td></tr>
+<tr><td>保留 <code>main</code> 的穩定性修正，套用到分支的新程式</td><td>包含平坦區塊的精度、記憶體上限與配置失敗處理。</td></tr>
+<tr><td>修正 Metal 的無效像素</td><td>影像含 NaN 時，Metal 會回傳非有限值，讓整份結果無效。分支在 Linux 上開發，沒有測到。</td></tr>
+<tr><td>我不 push，也不刪分支</td><td>這會影響遠端與其他人，留給你決定。</td></tr>
+</tbody></table></div>
+<h3 id="d-arch">架構整理</h3>
+<div class="scroll"><table>
+<thead><tr><th>決策</th><th>理由與代價</th></tr></thead>
+<tbody>
+<tr><td>所有 CPU 策略改用同一個 <code>IDomainSearcher</code></td><td>原本有兩套搜尋，其中一套一次只查一個 range，用不到 SIMD kernel。<code>norm-pruned</code> 因此由 870 ms 降到 441 ms。</td></tr>
+<tr><td><code>fisher</code> 改為 <code>fast</code> 的特例</td><td>兩者差別只在比對 1 種或 2 種亮度排序。<code>fisher</code> 由 132 ms 降到 71 ms。</td></tr>
+<tr><td>策略集中在一張註冊表</td><td>CLI 說明、GUI 選單與測試都從表中讀取，不必逐處修改。</td></tr>
+<tr><td>拆分 <code>Codec.cpp</code></td><td>原檔超過 1,100 行，混合四種責任。拆成 Encoder、Decoder、ColorConvert 與 FicFormat，<code>Codec.h</code> 的既有用法不變。</td></tr>
+<tr><td><code>Auto</code> 的 backend 順序不變</td><td>CPU 在 range 4 較快，Accelerate 在 range 8 以上較快，沒有單一答案。Mac 的 Auto 本來就選 Metal。</td></tr>
+<tr><td>不拆 <code>MainWindow</code></td><td>雖然有 900 行，但責任單一，拆分不會讓後續修改更容易。</td></tr>
+</tbody></table></div>
+<h3 id="d-methods">三個方法的選擇</h3>
+<p>三個方法分別改善速度、壓縮率與觀感，所以能獨立選用，也能疊加。<a href="https://uni-konstanz.de/mmsp/fractal2/html/Publi/Saup96a.html">Lean domain pools</a> 也在考慮之列，但它與 kd-tree 都是減少候選 domain，因此沒有採用。</p>
+<div class="scroll"><table>
+<thead><tr><th>方法</th><th>改善</th><th>選用方式</th><th>實測</th></tr></thead>
+<tbody>
+<tr><td>kd-tree 搜尋（<a href="https://uni-konstanz.de/mmsp/fractal2/html/Publi/Saup95a.html">Saupe 1995</a>）</td><td>速度</td><td><code>--search kd-tree</code>；GUI 的 Search</td><td>4 / 1 時比 <code>fast</code> 快 3.4 倍（595 ms 比 2,031 ms），PSNR 低 0.21 dB</td></tr>
+<tr><td>Quadtree 分割（<a href="https://sfu.ca/~rpyke/335/projects/andrew/report/report.html">Fisher 的方法</a>）</td><td>壓縮率</td><td><code>--partition quadtree</code>；GUI 的 Partition</td><td>bitrate 相近時，PSNR 比固定 8×8 高 1.24 dB（boat）與 1.58 dB（lena RGB）</td></tr>
+<tr><td>去塊濾波（<a href="https://uni-konstanz.de/mmsp/fractal2/html/Publi/GiSa00.html">Giang &amp; Saupe 2000</a>）</td><td>觀感</td><td><code>--deblock</code>；GUI 的 Deblock</td><td>7 張圖平均高 0.06 至 0.14 dB</td></tr>
+</tbody></table></div>
+<h3 id="d-kd">kd-tree 的設計決策</h3>
+<div class="scroll"><table>
+<thead><tr><th>決策</th><th>理由與代價</th></tr></thead>
+<tbody>
+<tr><td>每個葉節點剛好是一個 16 個 domain 的 SIMD panel</td><td>直接沿用既有 kernel，不需要另寫一套比對程式。</td></tr>
+<tr><td>每個 range 最多看 128 個葉節點</td><td>速度與畫質的折衷。不設上限時，誤差與全搜相同，測試就用這一點驗證。</td></tr>
+<tr><td>依誤差下界決定先看哪個節點</td><td>試過加入節點中心的距離，相同時間下畫質都較差，已否決。</td></tr>
+<tr><td>不設為預設</td><td>4 / 4 時 <code>fast</code> 又快又好（130 ms、35.24 dB，kd-tree 是 269 ms、35.18 dB）。kd-tree 只適合 step 1 或 2。</td></tr>
+</tbody></table></div>
+<h3 id="d-qt">Quadtree 的設計決策</h3>
+<div class="scroll"><table>
+<thead><tr><th>決策</th><th>理由與代價</th></tr></thead>
+<tbody>
+<tr><td>RMS 誤差超過固定的 tolerance 就切開</td><td>簡單，每個 block 只搜尋一次。沒有做 RD 最佳化，壓縮率還有進步空間。</td></tr>
+<tr><td>新增 <code>.fic</code> v5，不改 v4</td><td>舊檔照常讀取。代價是舊版程式讀不了 v5。</td></tr>
+<tr><td>Encoder 直接回傳量化後的值</td><td>畫面上的 PSNR 就是存檔後的 PSNR。uniform 則仍是量化前的值。</td></tr>
+<tr><td>只用 CPU</td><td>GPU 路徑假設 block 排成整齊的格子，改寫成本高。</td></tr>
+<tr><td>預設最大 block 16、tolerance 8</td><td>最大 32 可再省 6% 至 13% 的位元（tolerance 12），但 PSNR 低 0.75 至 1.4 dB。</td></tr>
+</tbody></table></div>
+<h3 id="d-db">去塊濾波的設計決策</h3>
+<div class="scroll"><table>
+<thead><tr><th>決策</th><th>理由與代價</th></tr></thead>
+<tbody>
+<tr><td>採用論文的概念，公式仿照 H.264</td><td>沿著分割邊界做自適應平滑，但不是論文的原式。</td></tr>
+<tr><td>至少一側是 8×8 以上的接縫才處理</td><td>第一版處理所有接縫，固定 4×4 的 boat 因此低了 0.37 dB。所以這個選項對固定 4×4 沒有作用。</td></tr>
+<tr><td>預設關閉，且不寫入 <code>.fic</code></td><td>不改變既有輸出。</td></tr>
+<tr><td>參數以 7 張測試影像調整</td><td>其他影像的效果可能較小。</td></tr>
+</tbody></table></div>
+<h3 id="d-extra">命令之外的改動</h3>
+<ul>
+<li>CLI 新增 <code>--save-fic</code>，可直接輸出壓縮檔。</li>
+<li>GUI 的設定改為兩列，否則新增的選項放不下。</li>
+<li>沒有 Qt TIFF plugin 時，TIFF 測試改為略過，不再失敗。</li>
+</ul>
+
+<h2 id="architecture">現有架構</h2>
+<figure><div class="scroll"><svg viewBox="0 0 920 735" role="img" aria-label="模組架構圖"><defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z"/></marker></defs><rect x="150" y="10" width="280" height="52" rx="5" class=""/>
+<text x="290.0" y="31.5" class="t">fic_gui</text>
+<text x="290.0" y="50.5" class="s">MainWindow，Qt6 Widgets</text>
+<rect x="490" y="10" width="280" height="52" rx="5" class=""/>
+<text x="630.0" y="31.5" class="t">fic_cli</text>
+<text x="630.0" y="50.5" class="s">main.cpp，命令列</text>
+<path d="M290 62 L290 98" marker-end="url(#a2)"/>
+<path d="M630 62 L630 98" marker-end="url(#a2)"/>
+<rect x="10" y="100" width="900" height="56" rx="5" class="soft"/>
+<text x="460.0" y="123.5" class="t">Codec.h：對外介面</text>
+<text x="460.0" y="142.5" class="s">encode()　·　saveCompressed() / loadCompressed()　·　Decoder / decode()　·　computePsnr()</text>
+<path d="M265 156 L265 198" marker-end="url(#a2)"/>
+<path d="M620 156 L620 198" marker-end="url(#a2)"/>
+<path d="M812 156 L812 198" marker-end="url(#a2)"/>
+<rect x="10" y="200" width="510" height="52" rx="5" class=""/>
+<text x="265.0" y="221.5" class="t">Encoder.cpp</text>
+<text x="265.0" y="240.5" class="s">檢查參數、切 plane、選 backend、失敗時退回 CPU</text>
+<rect x="540" y="200" width="160" height="52" rx="5" class=""/>
+<text x="620.0" y="221.5" class="t">FicFormat.cpp</text>
+<text x="620.0" y="240.5" class="s">讀寫 .fic v1–v5</text>
+<rect x="715" y="200" width="195" height="52" rx="5" class=""/>
+<text x="812.5" y="221.5" class="t">Decoder.cpp</text>
+<text x="812.5" y="240.5" class="s">迭代解碼、PSNR</text>
+<path d="M67 252 L67 298" marker-end="url(#a2)"/>
+<path d="M210 252 L210 298" marker-end="url(#a2)"/>
+<path d="M350 252 L350 298" marker-end="url(#a2)"/>
+<path d="M475 252 L475 298" marker-end="url(#a2)"/>
+<path d="M620 252 L620 298" marker-end="url(#a2)"/>
+<path d="M730 252 L730 298" marker-end="url(#a2)"/>
+<path d="M835 252 L835 298" marker-end="url(#a2)"/>
+<rect x="10" y="300" width="115" height="66" rx="5" class=""/>
+<text x="67.5" y="328.5" class="t">MetalBackend</text>
+<text x="67.5" y="347.5" class="s">GPU 一次算完</text>
+<rect x="135" y="300" width="150" height="66" rx="5" class=""/>
+<text x="210.0" y="319.0" class="t">BlasBackend</text>
+<text x="210.0" y="338.0" class="s">Accelerate、</text>
+<text x="210.0" y="357.0" class="s">oneMKL、CUDA</text>
+<rect x="300" y="300" width="100" height="66" rx="5" class=""/>
+<text x="350.0" y="328.5" class="t">CpuBackend</text>
+<text x="350.0" y="347.5" class="s">分批、多執行緒</text>
+<rect x="430" y="300" width="315" height="66" rx="5" class="new"/>
+<text x="587.5" y="328.5" class="t">Quadtree</text>
+<text x="587.5" y="347.5" class="s">決定切割；由 level 還原 block 位置</text>
+<rect x="760" y="300" width="150" height="66" rx="5" class="new"/>
+<text x="835.0" y="328.5" class="t">Deblock</text>
+<text x="835.0" y="347.5" class="s">接縫平滑</text>
+<path d="M430 333 L402 333" marker-end="url(#a2)"/>
+<path d="M210 366 L210 408" marker-end="url(#a2)"/>
+<path d="M350 366 L350 408" marker-end="url(#a2)"/>
+<path d="M590 366 L590 408" marker-end="url(#a2)"/>
+<rect x="135" y="410" width="150" height="52" rx="5" class=""/>
+<text x="210.0" y="431.5" class="t">DomainPool</text>
+<text x="210.0" y="450.5" class="s">展開 8 種 symmetry</text>
+<rect x="300" y="410" width="445" height="52" rx="5" class="soft"/>
+<text x="522.5" y="431.5" class="t">IDomainSearcher（DomainSearch.h）</text>
+<text x="522.5" y="450.5" class="s">prepare() 建立 pool 與索引，search() 查一批 range</text>
+<path class='d' d="M435 510 L435 464" marker-end="url(#a2)"/>
+<path class='d' d="M667 510 L667 464" marker-end="url(#a2)"/>
+<rect x="300" y="512" width="270" height="52" rx="5" class=""/>
+<text x="435.0" y="533.5" class="t">DomainSearch.cpp</text>
+<text x="435.0" y="552.5" class="s">exhaustive、norm-pruned、fisher、fast</text>
+<rect x="590" y="512" width="155" height="52" rx="5" class="new"/>
+<text x="667.5" y="533.5" class="t">KdTreeSearcher</text>
+<text x="667.5" y="552.5" class="s">kd-tree</text>
+<path d="M435 564 L435 606" marker-end="url(#a2)"/>
+<path d="M667 564 L667 606" marker-end="url(#a2)"/>
+<rect x="300" y="608" width="445" height="52" rx="5" class=""/>
+<text x="522.5" y="629.5" class="t">CpuDomainSearch</text>
+<text x="522.5" y="648.5" class="s">compact pool 與 SIMD panel kernel（一次 16 個 domain）</text>
+<rect x="10" y="682" width="900" height="44" rx="5" class="soft"/>
+<text x="460.0" y="709.0" class="t">共用：Types.h　BlockOps.h　Parallel.h　ComputeBackend　ColorConvert　Quantizer.h</text></svg></div><figcaption>實線是呼叫方向，虛線是實作介面。藍框是昨晚新增的三個模組。讀寫圖檔的 <code>src/qt/</code> 只有 GUI 與 CLI 使用，未畫出。另外省略兩個小依賴：<code>Deblock</code> 使用 <code>Quadtree.h</code> 的型別，<code>DomainSearch.cpp</code> 的註冊表會建立 <code>KdTreeSearcher</code>。</figcaption></figure>
+<h3 id="a-rules">讀圖重點</h3>
+<ul>
+<li>GUI 與 CLI 主要透過 <code>Codec.h</code> 使用 codec，另外只查詢可用的策略與硬體。</li>
+<li>quadtree 沒有自己的搜尋程式。它把每一層的 block 交給 <code>CpuBackend</code>，所以五種策略都能搭配。</li>
+<li>編碼、存檔與解碼共用 <code>Quadtree.h</code> 的走訪規則，block 位置只有一種定義。</li>
+<li>只有 BLAS 與 CUDA 還使用展開 8 份的 <code>DomainPool</code>。CPU 的 compact pool 每個 domain 只存一份。</li>
+</ul>
+<h3 id="a-strategies">搜尋策略</h3>
+<div class="scroll"><table>
+<thead><tr><th>Key</th><th>做法</th><th class="n">4 / 4</th><th class="n">PSNR</th></tr></thead>
+<tbody>
+<tr><td><code>exhaustive</code></td><td>比對所有 domain；唯一能用 GPU 與 BLAS 的策略</td><td class='n'>636 ms</td><td class='n'>35.30 dB</td></tr>
+<tr><td><code>norm-pruned</code></td><td>依對比排序，剩下的不可能更好時停止</td><td class='n'>429 ms</td><td class='n'>35.30 dB</td></tr>
+<tr><td><code>fast</code></td><td>只比亮度排序相同的 block，加一種接近的排序</td><td class='n'>130 ms</td><td class='n'>35.24 dB</td></tr>
+<tr><td><code>kd-tree</code></td><td>在特徵空間找最近鄰</td><td class='n'>269 ms</td><td class='n'>35.18 dB</td></tr>
+<tr><td><code>fisher</code></td><td>只比亮度排序相同的 block</td><td class='n'>69 ms</td><td class='n'>34.99 dB</td></tr>
+</tbody></table></div>
+<p>時間都是 CPU。<code>exhaustive</code> 改用 Metal 只要約 50 ms，所以在這台 Mac 上，4 / 4 用預設值就是最好的選擇。</p>
+<h3 id="a-extend">新增一種策略</h3>
+<ol>
+<li>在 <code>Types.h</code> 的 <code>SearchStrategy</code> 加一個值。</li>
+<li>繼承 <code>IDomainSearcher</code>，實作 <code>prepare()</code> 與 <code>search()</code>。</li>
+<li>在 <code>DomainSearch.cpp</code> 的註冊表加一列。CLI、GUI 與測試會自動納入。</li>
+</ol>
+
+<h2 id="flow">執行流程</h2>
+<h3 id="f-encode">編碼</h3>
+<figure><div class="scroll"><svg viewBox="0 0 920 760" role="img" aria-label="編碼流程圖"><defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z"/></marker></defs><rect x="290" y="10" width="340" height="48" rx="5" class=""/>
+<text x="460.0" y="39.0" class="t">影像與 CompressionParams</text>
+<path d="M460 58 L460 83" marker-end="url(#a3)"/>
+<rect x="230" y="85" width="460" height="52" rx="5" class=""/>
+<text x="460.0" y="106.5" class="t">檢查參數，裁切到 block 大小的倍數</text>
+<text x="460.0" y="125.5" class="s">拆成 plane：灰階、RGB，或 YCbCr 4:2:0</text>
+<path d="M460 137 L460 163" marker-end="url(#a3)"/>
+<rect x="330" y="165" width="260" height="48" rx="5" class="soft"/>
+<text x="460.0" y="194.0" class="t">每個 plane：分割方式？</text>
+<path d="M330 189 L310 189 L310 253" marker-end="url(#a3)"/>
+<text x="222" y="230" class="s l">uniform</text>
+<path d="M590 189 L770 189 L770 253" marker-end="url(#a3)"/>
+<text x="780" y="230" class="s l">quadtree</text>
+<rect x="170" y="255" width="280" height="52" rx="5" class=""/>
+<text x="310.0" y="276.5" class="t">選擇 backend</text>
+<text x="310.0" y="295.5" class="s">非 exhaustive 的策略固定用 CPU</text>
+<path d="M200 307 L100 353" marker-end="url(#a3)"/>
+<path d="M310 307 L310 353" marker-end="url(#a3)"/>
+<path d="M420 307 L520 353" marker-end="url(#a3)"/>
+<rect x="20" y="355" width="160" height="66" rx="5" class=""/>
+<text x="100.0" y="374.0" class="t">Metal</text>
+<text x="100.0" y="393.0" class="s">建 pool 與搜尋</text>
+<text x="100.0" y="412.0" class="s">都在 GPU</text>
+<rect x="235" y="355" width="150" height="66" rx="5" class=""/>
+<text x="310.0" y="374.0" class="t">CPU</text>
+<text x="310.0" y="393.0" class="s">依選擇的策略</text>
+<text x="310.0" y="412.0" class="s">建索引並搜尋</text>
+<rect x="440" y="355" width="160" height="66" rx="5" class=""/>
+<text x="520.0" y="374.0" class="t">BLAS / CUDA</text>
+<text x="520.0" y="393.0" class="s">展開 pool，</text>
+<text x="520.0" y="412.0" class="s">分塊做矩陣乘法</text>
+<path class='d' d="M180 388 L233 388" marker-end="url(#a3)"/>
+<text x="207" y="378" class="s">失敗</text>
+<path class='d' d="M440 388 L387 388" marker-end="url(#a3)"/>
+<text x="413" y="378" class="s">失敗</text>
+<path d="M100 421 L100 618" marker-end="url(#a3)"/>
+<path d="M310 421 L310 618" marker-end="url(#a3)"/>
+<path d="M520 421 L520 618" marker-end="url(#a3)"/>
+<rect x="645" y="255" width="250" height="52" rx="5" class="new"/>
+<text x="770.0" y="276.5" class="t">從最大的 block 開始</text>
+<text x="770.0" y="295.5" class="s">放不下的 block 直接切開</text>
+<path d="M770 307 L770 353" marker-end="url(#a3)"/>
+<rect x="645" y="355" width="250" height="66" rx="5" class="new"/>
+<text x="770.0" y="374.0" class="t">搜尋這一層的 block</text>
+<text x="770.0" y="393.0" class="s">CpuBackend 加上所選策略</text>
+<text x="770.0" y="412.0" class="s">domain step 隨大小放大</text>
+<path d="M770 421 L770 453" marker-end="url(#a3)"/>
+<rect x="645" y="455" width="250" height="52" rx="5" class="soft"/>
+<text x="770.0" y="476.5" class="t">RMS 誤差 ≤ tolerance？</text>
+<text x="770.0" y="495.5" class="s">最小的 block 一律接受</text>
+<path d="M895 481 L912 481 L912 388 L897 388" marker-end="url(#a3)"/>
+<text x="780" y="443" class="s l">否：切成 4 塊</text>
+<path d="M770 507 L770 538" marker-end="url(#a3)"/>
+<text x="780" y="527" class="s l">是</text>
+<rect x="645" y="540" width="250" height="52" rx="5" class="new"/>
+<text x="770.0" y="561.5" class="t">量化 scale，再重算 offset</text>
+<text x="770.0" y="580.5" class="s">記憶體內的值等於檔案內的值</text>
+<path d="M770 592 L770 618" marker-end="url(#a3)"/>
+<rect x="20" y="620" width="875" height="48" rx="5" class=""/>
+<text x="457.5" y="649.0" class="t">CompressedImage：每個 block 的 domain 位置、symmetry、scale、offset</text>
+<path d="M457 668 L457 698" marker-end="url(#a3)"/>
+<rect x="120" y="700" width="675" height="50" rx="5" class=""/>
+<text x="457.5" y="720.5" class="t">.fic 檔案</text>
+<text x="457.5" y="739.5" class="s">uniform 存成 v4，不符合條件時用 v1–v3；quadtree 存成 v5</text></svg></div><figcaption>虛線是失敗時退回 CPU。BLAS / CUDA 做到一半失敗時，CPU 從未完成的 block 接續。藍框是新增的 quadtree 流程。</figcaption></figure>
+<h3 id="f-search">CPU 如何搜尋一個 plane</h3>
+<ol>
+<li><code>prepare()</code> 把所有 domain 縮小一半、減去平均值，存成每 16 個一組的 panel，並建立策略需要的索引。</li>
+<li>多個執行緒各自領取一批 range block，同樣減去平均值。</li>
+<li>平坦的 block 不搜尋，直接存成常數。</li>
+<li>其餘的 block 轉成所需的 symmetry，再與 panel 比對。轉的是 range，所以 domain 不必存 8 份。</li>
+<li>由誤差最小的 domain 算出 scale 與 offset。</li>
+</ol>
+<h3 id="f-decode">解碼</h3>
+<figure><div class="scroll"><svg viewBox="0 0 920 330" role="img" aria-label="解碼流程圖"><defs><marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z"/></marker></defs><rect x="10" y="20" width="170" height="60" rx="5" class=""/>
+<text x="95.0" y="45.5" class="t">.fic 或記憶體結果</text>
+<text x="95.0" y="64.5" class="s">CompressedImage</text>
+<path d="M180 50 L218 50" marker-end="url(#a4)"/>
+<rect x="220" y="20" width="200" height="60" rx="5" class=""/>
+<text x="320.0" y="45.5" class="t">驗證內容</text>
+<text x="320.0" y="64.5" class="s">block 是否鋪滿、domain 是否越界</text>
+<path d="M420 50 L458 50" marker-end="url(#a4)"/>
+<rect x="460" y="20" width="190" height="60" rx="5" class=""/>
+<text x="555.0" y="45.5" class="t">建立兩份 plane</text>
+<text x="555.0" y="64.5" class="s">起始影像全為 128</text>
+<path d="M650 50 L698 50" marker-end="url(#a4)"/>
+<rect x="700" y="20" width="200" height="60" rx="5" class=""/>
+<text x="800.0" y="45.5" class="t">迭代一次</text>
+<text x="800.0" y="64.5" class="s">每個 block 平行計算</text>
+<path d="M800 80 L800 133" marker-end="url(#a4)"/>
+<rect x="700" y="135" width="200" height="52" rx="5" class="soft"/>
+<text x="800.0" y="156.5" class="t">達到迭代次數？</text>
+<text x="800.0" y="175.5" class="s">預設 10 次</text>
+<path d="M900 161 L912 161 L912 50 L902 50" marker-end="url(#a4)"/>
+<text x="812" y="112" class="s l">否，再做一次</text>
+<path d="M800 187 L800 238" marker-end="url(#a4)"/>
+<text x="812" y="218" class="s l">是</text>
+<rect x="700" y="240" width="200" height="60" rx="5" class="new"/>
+<text x="800.0" y="265.5" class="t">Deblock（可選）</text>
+<text x="800.0" y="284.5" class="s">只作用於輸出的副本</text>
+<path d="M700 270 L652 270" marker-end="url(#a4)"/>
+<rect x="430" y="240" width="220" height="60" rx="5" class=""/>
+<text x="540.0" y="265.5" class="t">色彩轉換</text>
+<text x="540.0" y="284.5" class="s">YCbCr 4:2:0 才需要</text>
+<path d="M430 270 L382 270" marker-end="url(#a4)"/>
+<rect x="160" y="240" width="220" height="60" rx="5" class=""/>
+<text x="270.0" y="265.5" class="t">輸出影像</text>
+<text x="270.0" y="284.5" class="s">有原圖時計算 PSNR</text></svg></div><figcaption>去塊濾波不影響迭代，所以 GUI 切換 Deblock 時只重畫目前的結果，不必重新解碼。GUI 播放時，每次迭代後都會走一次輸出步驟。</figcaption></figure>
+
+<h2 id="format">.fic 格式</h2>
+<p>存檔時自動選版本，v1 至 v5 都能讀取。</p>
+<div class="scroll"><table>
+<thead><tr><th>版本</th><th>用途</th><th>內容</th></tr></thead>
+<tbody>
+<tr><td>v1、v2、v3</td><td>v4 存不下時的備援，分別用於灰階、RGB、YCbCr 4:2:0</td><td>未量化的數值</td></tr>
+<tr><td>v4</td><td>uniform 的一般情況</td><td>domain 索引、symmetry 3 bits、scale 6 bits、offset 8 bits</td></tr>
+<tr><td>v5</td><td>quadtree</td><td>每個可切可不切的節點 1 bit，加上每個 block 的資料。scale 為 0 時省略 domain 與 symmetry</td></tr>
+</tbody></table></div>
+
+<h2 id="usage">使用方式</h2>
+<pre><code># 壓縮率優先：quadtree 加去塊，並存成 .fic
+./build/fic_cli --partition quadtree --search kd-tree --deblock \
+    --save-fic lena.fic images/lena.png out.png
+
+# 提高品質：降低 tolerance
+./build/fic_cli --partition quadtree --tolerance 5 images/lena.png out.png
+
+# 密集 domain：range 4、step 1
+./build/fic_cli --search kd-tree images/boat.png out.png 4 1</code></pre>
+<p>GUI 提供相同的選項。選了只能用 CPU 的設定時，Backend 選單會停用。</p>
+
+<h2 id="verification">驗證與 review</h2>
+<p>四輪 review 都沒有 Critical 或 Major。</p>
+<div class="scroll"><table>
+<thead><tr><th>輪次</th><th>範圍</th><th>Medium</th><th>處理</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>分支合併</td><td>1：BLAS 的 pool 超過記憶體上限時直接失敗</td><td>改為退回只需約 1/8 記憶體的 CPU 搜尋</td></tr>
+<tr><td>2</td><td>架構整理</td><td>無</td><td>補強兩個不夠嚴格的測試</td></tr>
+<tr><td>3</td><td>三個方法</td><td>1：kd-tree 在 range 2、3 時，記憶體約為預算的 1.5 倍</td><td>提早釋放特徵，並降低 pool 的上限</td></tr>
+<tr><td>4</td><td>第 3 輪的修正與文件</td><td>無</td><td>修正 GUI 狀態列文字與文件用詞</td></tr>
+</tbody></table></div>
+<ul>
+<li>加入三個方法後，全部 core 測試在 ASan、UBSan 與 TSan 下也通過。之後只改了 GUI 狀態列文字、一行註解與文件。</li>
+<li>400 個隨機損壞的 v5 檔案，不是被拒絕，就是能安全解碼。</li>
+<li>以 offscreen 模式操作過真正的 GUI 視窗，包含播放途中切換去塊。</li>
+</ul>
+
+<h2 id="limits">限制與待辦</h2>
+<h3 id="l-you">需要你處理</h3>
+<ul>
+<li>決定已合併的分支要不要刪除。</li>
+<li>在真正的螢幕上看一次 GUI，新的兩列設定最窄需要約 1,360 px。</li>
+</ul>
+<h3 id="l-known">已知限制</h3>
+<ul>
+<li>CUDA 與 oneMKL 沒有硬體可測。合併與整理都動過相關程式，使用前應先在對應機器上測試。</li>
+<li>這台 Mac 沒有 Qt TIFF plugin，TIFF 測試略過。</li>
+<li>quadtree、kd-tree 與其他非 <code>exhaustive</code> 的策略都不能用 GPU。</li>
+<li>GUI 的切換流程沒有自動化測試。</li>
+</ul>
+<h3 id="l-next">可以接著做</h3>
+<ul>
+<li>在 v4 與 v5 之上加入 entropy coding，進一步縮小檔案。</li>
+<li>以 RD 最佳化決定 quadtree 的切割。</li>
+<li>把 quadtree 或 kd-tree 移到 GPU。</li>
+</ul>
+</main>
+</div>
+<script>
+// Highlights the section being read. Without JavaScript the links still work.
+(() => {
+  const links = [...document.querySelectorAll(".toc a")];
+  const headings = links.map(a => document.getElementById(a.hash.slice(1)));
+  let current = null;
+  const update = () => {
+    let i = 0;
+    headings.forEach((h, k) => { if (h.getBoundingClientRect().top <= 120) i = k; });
+    if (innerHeight + scrollY >= document.documentElement.scrollHeight - 2) i = links.length - 1;
+    if (links[i] === current) return;
+    if (current) current.removeAttribute("aria-current");
+    current = links[i];
+    current.setAttribute("aria-current", "true");
+    const toc = document.querySelector(".toc");
+    if (toc.scrollHeight > toc.clientHeight) {
+      toc.scrollTop = current.offsetTop - toc.clientHeight / 2;
+    }
+  };
+  addEventListener("scroll", update, { passive: true });
+  addEventListener("resize", update);
+  update();
+})();
+</script>
+</body>
+</html>
